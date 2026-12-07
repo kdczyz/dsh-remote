@@ -1,0 +1,10 @@
+# 部署到你自己的 Cloudflare 账号（免费版即可）
+# 1. 改 name 为全局唯一名
+# 2. npx wrangler deploy
+name = "dsh-gateway"
+main = "gateway-worker.js"
+compatibility_date = "2026-12-05"
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "DshHub"

@@ -1,0 +1,10 @@
+.env
+*.env
+!*.env.example
+data/
+logs/
+accounts.json
+hosts.json
+telemetry.json
+node_modules/
+.DS_Store
