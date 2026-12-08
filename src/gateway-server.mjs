@@ -20,18 +20,25 @@ import { fileURLToPath } from 'node:url'
 import { acceptKey, WebSocketConnection } from './ws.mjs'
 import { HubAccountStore, RESERVED_SLUGS } from './hub-accounts.mjs'
 import { sendVerificationEmail } from './hub-smtp.mjs'
-import { renderAdminPage, renderAuthPage } from './hub-pages.mjs'
+import { renderAdminPage, renderAuthPage, renderDeviceEntryPage, renderDevicesPage } from './hub-pages.mjs'
 
 const RESERVED_SEGMENTS = RESERVED_SLUGS
 
-const HOST_ID_RE = /^[a-zA-Z0-9_-]{2,64}$/
+const HOST_ID_RE = /^[a-zA-Z0-9_-]{2,64}(?:\/remote[0-9]{1,3})?$/
+const DEVICE_SEGMENT_RE = /^remote[0-9]{1,3}$/
 const HOST_COOKIE_NAME = 'dsh-auth-gw-host'
 const LEGACY_HOST_COOKIE_NAME = 'dsh_gw_host'
 const ADMIN_COOKIE_NAME = 'dsh_hub_admin'
+const USER_COOKIE_NAME = 'dsh_hub_user'
 const REQ_CHUNK_BYTES = 64 * 1024
 const FIRST_BYTE_TIMEOUT_MS = 90_000
 const STREAM_IDLE_TIMEOUT_MS = 180_000
 const MAX_REQ_BODY_BYTES = 100 * 1024 * 1024
+const RT_E2E_MAX_REQ_BYTES = 16 * 1024
+const AGENT_PING_IDLE_MS = 15_000
+const AGENT_DEAD_RT_MS = 65_000
+const AGENT_DEAD_BULK_MS = 110_000
+const CLIENT_PING_IDLE_MS = 25_000
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
 
 const BIN_MAGIC = 0x44 // 'D'
@@ -87,7 +94,8 @@ function safeEqualHex(a, b) {
 function isValidHostId(raw) {
   if (typeof raw !== 'string') return false
   if (!HOST_ID_RE.test(raw)) return false
-  if (RESERVED_SEGMENTS.has(raw.toLowerCase())) return false
+  const parts = raw.toLowerCase().split('/')
+  if (parts.some((part) => RESERVED_SEGMENTS.has(part))) return false
   return true
 }
 
@@ -112,33 +120,62 @@ function parseCookies(header) {
   return out
 }
 
-export function resolveInboundHost(req, url) {
+/**
+ * 解析入站主机：支持 `/<hostId>` 与多设备路径 `/<account>/remoteN`。
+ * resolveHostId 可选：把请求里的路径 / 旧版别名解析成账号库中的规范 hostId（如 `1206047395/remote1`）。
+ */
+export function resolveInboundHost(req, url, { resolveHostId = null } = {}) {
+  const canonical = (candidate) => {
+    if (typeof resolveHostId === 'function') {
+      const resolved = resolveHostId(candidate)
+      if (resolved) return resolved
+    }
+    return isValidHostId(candidate) ? candidate : ''
+  }
+
   const hostHeader = String(req.headers['x-forwarded-host'] || req.headers.host || '')
   const subHost = hostIdFromSubdomain(hostHeader)
   if (subHost) {
-    return { hostId: subHost, stripHostPrefix: false, setHostCookie: false }
+    return { hostId: canonical(subHost) || subHost, stripPrefix: '', setHostCookie: false }
   }
 
   const segs = url.pathname.split('/')
   const firstSeg = segs[1] || ''
+  const secondSeg = segs[2] || ''
   if (isValidHostId(firstSeg)) {
-    return { hostId: firstSeg, stripHostPrefix: true, setHostCookie: true }
+    // 多设备路径：/<account>/remoteN（只认 remoteN，避免与业务路径冲突）
+    if (DEVICE_SEGMENT_RE.test(secondSeg)) {
+      const composite = `${firstSeg}/${secondSeg}`
+      const resolvedComposite = canonical(composite)
+      if (resolvedComposite) {
+        return {
+          hostId: resolvedComposite,
+          stripPrefix: `/${firstSeg}/${secondSeg}`,
+          setHostCookie: true,
+        }
+      }
+    }
+    return {
+      hostId: canonical(firstSeg) || firstSeg,
+      stripPrefix: `/${firstSeg}`,
+      setHostCookie: true,
+    }
   }
 
   const queryHost = url.searchParams.get('__host') || url.searchParams.get('host') || ''
   if (isValidHostId(queryHost)) {
-    return { hostId: queryHost, stripHostPrefix: false, setHostCookie: true }
+    return { hostId: canonical(queryHost) || queryHost, stripPrefix: '', setHostCookie: true }
   }
 
   const headerHost = String(req.headers['x-dsh-host'] || '')
   if (isValidHostId(headerHost)) {
-    return { hostId: headerHost, stripHostPrefix: false, setHostCookie: true }
+    return { hostId: canonical(headerHost) || headerHost, stripPrefix: '', setHostCookie: true }
   }
 
   const cookies = parseCookies(req.headers.cookie || '')
   const cookieHost = cookies[HOST_COOKIE_NAME] || cookies[LEGACY_HOST_COOKIE_NAME] || ''
   if (isValidHostId(cookieHost)) {
-    return { hostId: cookieHost, stripHostPrefix: false, setHostCookie: false }
+    return { hostId: canonical(cookieHost) || cookieHost, stripPrefix: '', setHostCookie: false }
   }
 
   return null
@@ -164,6 +201,8 @@ function isRealtimeControlPath(pathname) {
     pathname === '/__dsh/health'
     || pathname === '/__dsh/handshake'
     || pathname === '/__dsh/bind'
+    || pathname === '/__dsh/pair'
+    || pathname === '/__dsh/challenge'
     || pathname === '/__dsh/v3/pair'
     || pathname === '/__dsh/v3/challenge'
     || pathname === '/__dsh/v3/bind'
@@ -172,6 +211,12 @@ function isRealtimeControlPath(pathname) {
 
 const STRICT_EDGE_HTTP_WHITELIST = new Map([
   ['/__dsh/health', new Set(['GET', 'HEAD', 'OPTIONS'])],
+  // v2 端到端握手入口：只交换临时公钥，不含任何明文凭据，严格模式下必须放行
+  ['/__dsh/handshake', new Set(['GET', 'HEAD', 'POST', 'OPTIONS'])],
+  // v2 设备绑定 / 配对 / 挑战：与 v3 等价，只走端到端密文，不含明文口令
+  ['/__dsh/pair', new Set(['POST', 'OPTIONS'])],
+  ['/__dsh/challenge', new Set(['POST', 'OPTIONS'])],
+  ['/__dsh/bind', new Set(['POST', 'OPTIONS'])],
   ['/__dsh/v3/pair', new Set(['POST', 'OPTIONS'])],
   ['/__dsh/v3/challenge', new Set(['POST', 'OPTIONS'])],
   ['/__dsh/v3/bind', new Set(['POST', 'OPTIONS'])],
@@ -193,18 +238,23 @@ function isStrictBlockedHttpPath(pathname, url, req = null, { blindRelayOnly = f
   if (raw.includes('\0') || /(^|\/)\.\.(\/|$)/.test(raw)) return true
   if (hasForbiddenSecretQuery(url)) return true
   const method = String(req?.method || 'GET').toUpperCase()
-  const allowedMethods = STRICT_EDGE_HTTP_WHITELIST.get(raw)
-  if (allowedMethods) {
-    return !allowedMethods.has(method)
+
+  // 纯盲中转：不透传任何明文前端，只放行 E2EE 端点
+  if (blindRelayOnly) {
+    const allowedMethods = STRICT_EDGE_HTTP_WHITELIST.get(raw)
+    if (allowedMethods) return !allowedMethods.has(method)
+    return true
   }
-  if (!blindRelayOnly && raw === '/__dsh/connect') {
-    // 非纯盲中转兼容模式下，仅放行无查询参数的 GET /__dsh/connect (Accept: text/html)
-    const accept = String(req?.headers?.accept || '').toLowerCase()
-    if (method === 'GET' && url.search === '' && accept.includes('text/html')) {
-      return false
-    }
-  }
-  return true
+
+  // 严格零知识：与宿主机保持一致——只挡明文业务接口与带口令的 connect，
+  // 放行 HTML / 静态资源，让浏览器拿到宿主机自己的零知识解锁页（E2EE v2 前端壳）。
+  if (raw === '/__dsh/connect' || raw.startsWith('/__dsh/connect/')) return true
+  if (raw === '/api' || raw.startsWith('/api/')) return true
+  if (raw === '/botmode/api' || raw.startsWith('/botmode/api/')) return true
+  if (raw === '/gw' || raw.startsWith('/gw/')) return true
+  // 控制面接口不允许走设备通道
+  if (raw.startsWith('/__dsh/e2e') && method !== 'POST' && method !== 'OPTIONS') return true
+  return false
 }
 
 function parseOriginList(raw) {
@@ -224,31 +274,53 @@ function parseOriginList(raw) {
   return [...new Set(out)]
 }
 
-function isLocalLoopbackOrigin(origin) {
+function isDesktopAppOriginUrl(u) {
+  return (u.protocol === 'app:' || u.protocol === 'dsh:' || u.protocol === 'dsh-app:')
+    && (u.hostname === 'app' || u.hostname === 'localhost')
+}
+
+function isLocalOrPrivateOrigin(origin, selfOrigin = '') {
   try {
     const u = new URL(origin)
-    return (u.protocol === 'http:' || u.protocol === 'https:')
-      && (u.hostname === '127.0.0.1' || u.hostname === 'localhost' || u.hostname === '[::1]')
+    // 允许 DeepSeek Harness Electron 桌面端自定义协议源（dsh-app://app / app://app / dsh://app）
+    if (isDesktopAppOriginUrl(u)) {
+      return true
+    }
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
+    if (selfOrigin && u.origin === selfOrigin) return true
+    const h = u.hostname.toLowerCase()
+    if (h === '127.0.0.1' || h === 'localhost' || h === '[::1]' || h.endsWith('.local')) return true
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h)
+    if (m) {
+      const a = Number(m[1])
+      const b = Number(m[2])
+      if (a === 10) return true
+      if (a === 192 && b === 168) return true
+      if (a === 172 && b >= 16 && b <= 31) return true
+      if (a === 100 && b >= 64 && b <= 127) return true // Tailscale CGNAT
+    }
+    return false
   } catch {
     return false
   }
 }
 
-function resolveAllowedEmbedOrigin(candidate, allowedOrigins = []) {
+function resolveAllowedEmbedOrigin(candidate, allowedOrigins = [], selfOrigin = '') {
   const s = String(candidate || '').trim()
   if (!s) return ''
   let normalized
   try {
     const u = new URL(s)
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return ''
-    normalized = u.origin
+    const isDesktopApp = isDesktopAppOriginUrl(u)
+    if (!isDesktopApp && u.protocol !== 'http:' && u.protocol !== 'https:') return ''
+    normalized = isDesktopApp ? `${u.protocol}//${u.host}` : u.origin
   } catch {
     return ''
   }
   if (allowedOrigins.length > 0) {
     return allowedOrigins.includes(normalized) ? normalized : ''
   }
-  return isLocalLoopbackOrigin(normalized) ? normalized : ''
+  return isLocalOrPrivateOrigin(normalized, selfOrigin) ? normalized : ''
 }
 
 function resolveCorsOrigin(req, allowedOrigins = []) {
@@ -491,7 +563,7 @@ class HostRoom {
   addAgent(ws, { lane, protoVer, e2eMode, ip = '' }) {
     const now = Date.now()
     const wasOffline = this.allAgents.size === 0
-    const record = { ws, lane, protoVer, e2eMode, ip: String(ip || ''), connectedAt: now }
+    const record = { ws, lane, protoVer, e2eMode, ip: String(ip || ''), connectedAt: now, lastActivityAt: now }
     // 按泳道踢除旧僵尸连接：rt 与 bulk 双泳道并存互不干扰
     if (lane === 'default') {
       for (const old of [...this.allAgents]) {
@@ -515,7 +587,10 @@ class HostRoom {
       firstOnline: wasOffline,
     })
 
+    ws.on('pong', () => { record.lastActivityAt = Date.now() })
+    ws.on('ping', () => { record.lastActivityAt = Date.now() })
     ws.on('message', (payload, isText) => {
+      record.lastActivityAt = Date.now()
       if (isText) {
         const text = payload.toString('utf8')
         if (text === 'ping') {
@@ -580,20 +655,47 @@ class HostRoom {
   }
 
   pickAgent(preferredLane = null) {
-    const lastOf = (lane) => {
+    const bestOf = (lane) => {
       const set = this.agentsByLane.get(lane)
       if (!set || set.size === 0) return null
-      let last = null
-      for (const item of set) last = item
-      return last
+      let best = null
+      for (const item of set) {
+        if (!item.ws || item.ws.closed) continue
+        if (!best || item.ws.bufferedAmount <= best.ws.bufferedAmount) best = item
+      }
+      return best
     }
     if (preferredLane === 'rt') {
-      return lastOf('rt') || lastOf('default') || lastOf('bulk')
+      return bestOf('rt') || bestOf('default') || bestOf('bulk')
     }
     if (preferredLane === 'bulk') {
-      return lastOf('bulk') || lastOf('default') || lastOf('rt')
+      return bestOf('bulk') || bestOf('default') || bestOf('rt')
     }
-    return lastOf('rt') || lastOf('default') || lastOf('bulk')
+    return bestOf('rt') || bestOf('default') || bestOf('bulk')
+  }
+
+  /** 服务端周期保活与僵尸连接回收：防止 NAT 静默断流及半开连接长期阻塞用户请求。 */
+  sweepLiveness(now = Date.now()) {
+    for (const record of [...this.allAgents]) {
+      if (!record.ws || record.ws.closed) continue
+      const idleMs = now - (record.lastActivityAt || record.connectedAt || now)
+      const deadLimit = record.lane === 'bulk' ? AGENT_DEAD_BULK_MS : AGENT_DEAD_RT_MS
+      if (idleMs > deadLimit) {
+        this.logger?.warn?.(`dsh-gateway-hub: evicting stale agent host=${this.hostId} lane=${record.lane} idleMs=${idleMs}`)
+        try { record.ws.close(4001, 'agent heartbeat timeout') } catch {}
+        continue
+      }
+      if (idleMs >= AGENT_PING_IDLE_MS && record.ws.bufferedAmount < 64 * 1024) {
+        try { record.ws.ping() } catch {}
+      }
+    }
+    for (const client of [...this.clients.values()]) {
+      if (!client.ws || client.ws.closed) continue
+      const idleMs = now - (client.lastActivityAt || client.connectedAt || now)
+      if (idleMs >= CLIENT_PING_IDLE_MS && client.ws.bufferedAmount < 64 * 1024) {
+        try { client.ws.ping() } catch {}
+      }
+    }
   }
 
   isStrictE2e() {
@@ -620,11 +722,6 @@ class HostRoom {
       return
     }
 
-    const preferredLane = isRealtimeControlPath(upstreamPath) ? 'rt' : 'bulk'
-    const agent = this.pickAgent(preferredLane)
-    if (!agent) {
-      return sendJson(res, 503, { error: 'agent_offline', hostId: this.hostId }, corsHeaders)
-    }
     const strictEnforced = this.blindRelayOnly || this.isStrictE2e()
     if (strictEnforced && isStrictBlockedHttpPath(upstreamPath, url, req, { blindRelayOnly: this.blindRelayOnly })) {
       return sendJson(res, 403, {
@@ -644,6 +741,14 @@ class HostRoom {
       } catch (err) {
         return sendJson(res, 413, { error: String(err?.message || 'body_error') }, corsHeaders)
       }
+    }
+
+    // 交互式小包 E2EE API（<= 16KB，如聊天、点击、状态查询）与握手控制路径走低延迟 rt 泳道，大文件/静态资源走 bulk 泳道
+    const isSmallE2e = upstreamPath === '/__dsh/e2e' && (!bodyBuf || bodyBuf.length <= RT_E2E_MAX_REQ_BYTES)
+    const preferredLane = (isRealtimeControlPath(upstreamPath) || isSmallE2e) ? 'rt' : 'bulk'
+    const agent = this.pickAgent(preferredLane)
+    if (!agent) {
+      return sendJson(res, 503, { error: 'agent_offline', hostId: this.hostId }, corsHeaders)
     }
 
     const id = randomUUID()
@@ -688,6 +793,12 @@ class HostRoom {
       if (this.pending.has(id) && !res.writableEnded) {
         clearTimeout(entry.timer)
         this.pending.delete(id)
+        // 通知宿主机立即取消对应的上游请求，避免已断开的下载继续白白占用上行带宽
+        try {
+          if (entry.agent?.ws && !entry.agent.ws.closed) {
+            entry.agent.ws.sendText(JSON.stringify({ type: 'req-cancel', id }))
+          }
+        } catch {}
       }
     })
 
@@ -761,11 +872,14 @@ class HostRoom {
       lane: clientLane,
       ip: clientIp,
       connectedAt: Date.now(),
+      lastActivityAt: Date.now(),
       bytesUp: 0,
       bytesDown: 0,
     }
     this.clients.set(bridgeId, clientRec)
     this.accountStore?.recordTraffic?.(this.hostId, { clientIp })
+    clientWs.on('pong', () => { clientRec.lastActivityAt = Date.now() })
+    clientWs.on('ping', () => { clientRec.lastActivityAt = Date.now() })
 
     const fwdHeaders = scrubForwardHeaders(req)
     try {
@@ -782,6 +896,7 @@ class HostRoom {
     }
 
     clientWs.on('message', (payload, isText) => {
+      clientRec.lastActivityAt = Date.now()
       const targetAgent = this.pickAgent(clientLane)
       if (!targetAgent) {
         try { clientWs.close(1011, 'agent offline') } catch {}
@@ -861,7 +976,7 @@ class HostRoom {
       if (payload.length > 0 && !entry.res.writableEnded) {
         this.accountStore?.recordTraffic?.(this.hostId, { bytesDown: payload.length })
         try {
-          entry.res.write(Buffer.from(payload))
+          entry.res.write(payload)
         } catch {
           clearTimeout(entry.timer)
           this.pending.delete(meta.id)
@@ -872,6 +987,7 @@ class HostRoom {
     if (type === BIN_TYPE.WS_BIN && meta?.id) {
       const client = this.clients.get(meta.id)
       if (client) {
+        client.lastActivityAt = Date.now()
         if (payload.length > 0) {
           client.bytesDown += payload.length
           this.accountStore?.recordTraffic?.(this.hostId, { bytesDown: payload.length })
@@ -924,6 +1040,8 @@ class HostRoom {
       const status = Number(msg.status) || 200
       if (!entry.res.headersSent) {
         applyResponseHeaders(entry.res, msg.headers, entry)
+        // 禁止 Nginx/反代缓冲流式分块与 SSE，确保首字节和每块数据零延迟直达浏览器
+        entry.res.setHeader('x-accel-buffering', 'no')
         entry.res.writeHead(status)
       }
       if (NULL_BODY_STATUSES.has(status)) {
@@ -1052,6 +1170,7 @@ export function createGatewayServer({
   adminMaxFailures = 5,
   dataDir = join(homedir(), '.dsh-gateway-hub'),
   publicUrl = '',
+  clientUrlTemplate = '',
   requireAccount = true,
   randomSlug = false,
   blindRelayOnly = false,
@@ -1095,6 +1214,7 @@ export function createGatewayServer({
     logger,
   })
   const rooms = new Map() // hostId -> HostRoom
+  const clientEntryTemplate = String(clientUrlTemplate || '').trim()
 
   function getRoom(hostId) {
     const key = String(hostId || '').toLowerCase()
@@ -1110,17 +1230,68 @@ export function createGatewayServer({
     return room
   }
 
-  function stripHostPrefixPath(pathname, hostId, stripHostPrefix) {
-    if (!stripHostPrefix) return pathname
-    const prefix = `/${hostId}`
-    if (pathname === prefix) return '/'
-    if (pathname.startsWith(`${prefix}/`)) return pathname.slice(prefix.length) || '/'
+  function stripHostPrefixPath(pathname, stripPrefix) {
+    if (!stripPrefix) return pathname
+    if (pathname === stripPrefix) return '/'
+    if (pathname.startsWith(`${stripPrefix}/`)) return pathname.slice(stripPrefix.length) || '/'
     return pathname
   }
 
   function isAdminAuthed(req) {
     const cookies = parseCookies(req.headers.cookie || '')
     return accountStore.verifyAdminCookieToken(cookies[ADMIN_COOKIE_NAME] || '')
+  }
+
+  function currentUserEmail(req) {
+    const cookies = parseCookies(req.headers.cookie || '')
+    return accountStore.verifyUserCookieToken(cookies[USER_COOKIE_NAME] || '')
+  }
+
+  function userCookieHeader(email, req) {
+    const token = accountStore.issueUserCookieToken(email)
+    const secureAttr = isHttpsRequest(req) ? '; Secure' : ''
+    return `${USER_COOKIE_NAME}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200${secureAttr}`
+  }
+
+  function buildEntryUrl(hostId, reqOrigin) {
+    const base = String(reqOrigin || publicUrl || '').replace(/\/+$/, '')
+    if (clientEntryTemplate) {
+      return clientEntryTemplate
+        .replace(/\{hostId\}/g, encodeURIComponent(hostId))
+        .replace(/\{host\}/g, encodeURIComponent(hostId))
+    }
+    return base ? `${base}/${hostId}` : `/${hostId}`
+  }
+
+  function decorateHosts(hosts, reqOrigin) {
+    return (Array.isArray(hosts) ? hosts : []).map((h) => {
+      const stats = getRoom(h.hostId).getStatsSnapshot()
+      return {
+        ...h,
+        entryUrl: h.entryUrl || buildEntryUrl(h.hostId, reqOrigin),
+        online: Boolean(stats.online),
+        agentConns: stats.agentConns,
+      }
+    })
+  }
+
+  function describeHosts(email, reqOrigin) {
+    return accountStore.listHosts(email, reqOrigin).map((h) => {
+      const stats = getRoom(h.hostId).getStatsSnapshot()
+      return {
+        ...h,
+        online: Boolean(stats.online),
+        agentConns: stats.agentConns,
+        clientDeviceCount: stats.clientDeviceCount,
+        entryUrl: buildEntryUrl(h.hostId, reqOrigin),
+      }
+    })
+  }
+
+  function kickUserHosts(email, reason) {
+    for (const h of accountStore.listHosts(email)) {
+      rooms.get(h.hostId)?.kickAll(reason)
+    }
   }
 
   async function handleControlRoutes(req, res, url) {
@@ -1137,11 +1308,26 @@ export function createGatewayServer({
       const initialMode = url.searchParams.get('mode')
         || (pathname === '/register' ? 'register' : (pathname === '/reset' ? 'reset' : 'login'))
       const requestedParentOrigin = url.searchParams.get('parentOrigin') || ''
-      const targetOrigin = embed ? resolveAllowedEmbedOrigin(requestedParentOrigin, allowedEmbedOrigins) : ''
+      const deviceKey = url.searchParams.get('deviceKey') || ''
+      const deviceLabel = url.searchParams.get('deviceLabel') || ''
+      const rawNext = String(url.searchParams.get('next') || '').trim()
+      const nextPath = rawNext.startsWith('/') && !rawNext.startsWith('//') ? rawNext : '/devices'
+      let selfOrigin = ''
+      try { selfOrigin = effectivePublicUrl ? new URL(effectivePublicUrl).origin : '' } catch {}
+      const targetOrigin = embed ? resolveAllowedEmbedOrigin(requestedParentOrigin, allowedEmbedOrigins, selfOrigin) : ''
+      let targetFrameSource = targetOrigin
+      if (targetOrigin) {
+        try {
+          const tu = new URL(targetOrigin)
+          if (isDesktopAppOriginUrl(tu)) {
+            targetFrameSource = `${targetOrigin} ${tu.protocol}`
+          }
+        } catch {}
+      }
       const frameAncestors = embed
         ? (allowedEmbedOrigins.length > 0
           ? allowedEmbedOrigins.join(' ')
-          : (targetOrigin ? targetOrigin : "'none'"))
+          : (targetFrameSource || "'none'"))
         : "'none'"
       const authSecHeaders = {
         'content-security-policy': `frame-ancestors ${frameAncestors}`,
@@ -1157,7 +1343,35 @@ export function createGatewayServer({
         randomSlug,
         theme,
         initialMode,
+        deviceKey,
+        deviceLabel,
+        nextPath,
       }), authSecHeaders)
+      return true
+    }
+
+    // ── 我的设备（多主机）页面 ──
+    if (method === 'GET' && (pathname === '/devices' || pathname === '/account')) {
+      const email = currentUserEmail(req)
+      if (!email) {
+        res.writeHead(302, { location: '/auth?next=/devices', 'cache-control': 'no-store' })
+        res.end()
+        return true
+      }
+      const hosts = describeHosts(email, effectivePublicUrl)
+      sendHtml(res, 200, renderDevicesPage({
+        email,
+        accountSlug: accountStore.getUserByEmail(email)?.slug || '',
+        hosts,
+        publicUrl: effectivePublicUrl,
+        randomSlug,
+      }), {
+        'content-security-policy': "frame-ancestors 'none'",
+        'referrer-policy': 'no-referrer',
+        'x-content-type-options': 'nosniff',
+        'x-frame-options': 'DENY',
+        'cache-control': 'no-store',
+      })
       return true
     }
 
@@ -1184,10 +1398,23 @@ export function createGatewayServer({
         password: body.password,
         confirmPassword: body.confirmPassword,
         turnstileToken: body.turnstileToken,
+        deviceKey: body.deviceKey,
+        deviceLabel: body.deviceLabel,
         remoteIp,
         reqOrigin: origin,
       })
-      sendJson(res, r.status || (r.ok ? 201 : 400), r)
+      if (r.ok && r.user?.email) {
+        const hosts = describeHosts(r.user.email, effectivePublicUrl)
+        r.user.hosts = hosts
+        if (body.registerDevice === true && hosts[0]) {
+          r.user.hostId = hosts[0].hostId
+          r.user.publicUrl = hosts[0].publicUrl
+          r.user.deviceLabel = hosts[0].label
+          r.user.deviceCreated = true
+        }
+      }
+      sendJson(res, r.status || (r.ok ? 201 : 400), r,
+        r.ok && r.user?.email ? { 'set-cookie': userCookieHeader(r.user.email, req) } : {})
       return true
     }
 
@@ -1198,14 +1425,39 @@ export function createGatewayServer({
         email: body.email,
         password: body.password,
         turnstileToken: body.turnstileToken,
-        rotateAgentSecret: Boolean(body.rotateAgentSecret),
+        // 普通网页登录绝不轮换已有设备密钥，避免在线宿主机被无声踢下线
+        rotateAgentSecret: false,
         remoteIp,
         reqOrigin: origin,
       })
-      if (r.ok && r.rotated && r.user?.slug) {
-        rooms.get(r.user.slug)?.kickAll('agent secret rotated')
+      if (r.ok && r.user?.email && body.registerDevice === true) {
+        // 插件通道二登录：自动将当前宿主机加入设备列表（同机复用，新机自动分配 remote2/remote3…），互不顶号
+        const enrolled = accountStore.enrollDeviceHost({
+          email: r.user.email,
+          deviceKey: body.deviceKey,
+          deviceLabel: body.deviceLabel,
+          isHostOnline: (hid) => (rooms.get(hid)?.allAgents?.size || 0) > 0,
+          reqOrigin: effectivePublicUrl,
+        })
+        if (!enrolled.ok) {
+          sendJson(res, enrolled.status || 400, enrolled, { 'set-cookie': userCookieHeader(r.user.email, req) })
+          return true
+        }
+        if (enrolled.rotated) {
+          rooms.get(enrolled.hostId)?.kickAll('host secret rotated')
+        }
+        r.user.hostId = enrolled.hostId
+        r.user.agentSecret = enrolled.agentSecret
+        r.user.agentSecretIssued = true
+        r.user.publicUrl = enrolled.host.publicUrl
+        r.user.deviceLabel = enrolled.host.label
+        r.user.deviceCreated = enrolled.created
       }
-      sendJson(res, r.status || (r.ok ? 200 : 401), r)
+      if (r.ok && r.user?.email) {
+        r.user.hosts = describeHosts(r.user.email, effectivePublicUrl)
+      }
+      sendJson(res, r.status || (r.ok ? 200 : 401), r,
+        r.ok && r.user?.email ? { 'set-cookie': userCookieHeader(r.user.email, req) } : {})
       return true
     }
 
@@ -1230,18 +1482,115 @@ export function createGatewayServer({
     if (method === 'POST' && pathname === '/api/auth/reset-password') {
       let body
       try { body = await readJsonBody(req) } catch { return sendJson(res, 400, { ok: false, error: 'invalid_json', message: '请求格式错误' }), true }
+      const enrollFromPlugin = body.registerDevice === true
       const r = await accountStore.resetPassword({
         email: body.email,
         code: body.code,
         password: body.password,
         confirmPassword: body.confirmPassword,
         turnstileToken: body.turnstileToken,
-        rotateAgentSecret: body.rotateAgentSecret !== false,
+        rotateAgentSecret: enrollFromPlugin ? false : (body.rotateAgentSecret !== false),
         remoteIp,
         reqOrigin: origin,
       })
-      if (r.ok && r.rotated && r.user?.slug) {
-        rooms.get(r.user.slug)?.kickAll('agent secret rotated')
+      if (r.ok && r.user?.email && enrollFromPlugin) {
+        const enrolled = accountStore.enrollDeviceHost({
+          email: r.user.email,
+          deviceKey: body.deviceKey,
+          deviceLabel: body.deviceLabel,
+          isHostOnline: (hid) => (rooms.get(hid)?.allAgents?.size || 0) > 0,
+          reqOrigin: effectivePublicUrl,
+        })
+        if (!enrolled.ok) {
+          sendJson(res, enrolled.status || 400, enrolled, { 'set-cookie': userCookieHeader(r.user.email, req) })
+          return true
+        }
+        if (enrolled.rotated) {
+          rooms.get(enrolled.hostId)?.kickAll('host secret rotated')
+        }
+        r.user.hostId = enrolled.hostId
+        r.user.agentSecret = enrolled.agentSecret
+        r.user.agentSecretIssued = true
+        r.user.publicUrl = enrolled.host.publicUrl
+        r.user.deviceLabel = enrolled.host.label
+        r.user.deviceCreated = enrolled.created
+      } else if (r.ok && r.rotated && r.user?.email) {
+        kickUserHosts(r.user.email, 'agent secret rotated')
+      }
+      if (r.ok && r.user?.email) r.user.hosts = describeHosts(r.user.email, effectivePublicUrl)
+      sendJson(res, r.status || (r.ok ? 200 : 400), r,
+        r.ok && r.user?.email ? { 'set-cookie': userCookieHeader(r.user.email, req) } : {})
+      return true
+    }
+
+    // ── 账号会话与多主机（设备）管理 ──
+    if (method === 'POST' && (pathname === '/api/auth/logout' || pathname === '/api/account/logout')) {
+      sendJson(res, 200, { ok: true }, {
+        'set-cookie': `${USER_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
+      })
+      return true
+    }
+
+    if (pathname === '/api/account/hosts') {
+      const email = currentUserEmail(req)
+      if (!email) {
+        sendJson(res, 401, { ok: false, error: 'account_session_required', message: '请先登录账号' })
+        return true
+      }
+      if (method === 'GET') {
+        sendJson(res, 200, {
+          ok: true,
+          email,
+          hosts: describeHosts(email, effectivePublicUrl),
+          gatewayUrl: effectivePublicUrl,
+        })
+        return true
+      }
+      if (method === 'POST') {
+        let body
+        try { body = await readJsonBody(req) } catch { return sendJson(res, 400, { ok: false, error: 'invalid_json', message: '请求格式错误' }), true }
+        const r = accountStore.createHost({
+          email,
+          label: body.label,
+          reqOrigin: effectivePublicUrl,
+        })
+        if (r.ok) {
+          r.host = { ...r.host, online: false, agentConns: 0, entryUrl: buildEntryUrl(r.host.hostId, effectivePublicUrl) }
+        }
+        sendJson(res, r.status || (r.ok ? 201 : 400), r)
+        return true
+      }
+      sendJson(res, 405, { ok: false, error: 'method_not_allowed' })
+      return true
+    }
+
+    if (method === 'POST' && pathname === '/api/account/hosts/rename') {
+      const email = currentUserEmail(req)
+      if (!email) {
+        sendJson(res, 401, { ok: false, error: 'account_session_required', message: '请先登录账号' })
+        return true
+      }
+      let body
+      try { body = await readJsonBody(req) } catch { return sendJson(res, 400, { ok: false, error: 'invalid_json', message: '请求格式错误' }), true }
+      const r = accountStore.renameHost({ email, hostId: body.hostId, label: body.label })
+      sendJson(res, r.status || (r.ok ? 200 : 400), r)
+      return true
+    }
+
+    if (method === 'POST' && (pathname === '/api/account/hosts/revoke' || pathname === '/api/account/hosts/rotate')) {
+      const email = currentUserEmail(req)
+      if (!email) {
+        sendJson(res, 401, { ok: false, error: 'account_session_required', message: '请先登录账号' })
+        return true
+      }
+      let body
+      try { body = await readJsonBody(req) } catch { return sendJson(res, 400, { ok: false, error: 'invalid_json', message: '请求格式错误' }), true }
+      const hostId = String(body.hostId || '').toLowerCase()
+      const r = pathname.endsWith('/revoke')
+        ? accountStore.revokeHost({ email, hostId })
+        : accountStore.rotateHostSecret({ email, hostId })
+      if (r.ok) {
+        rooms.get(hostId)?.kickAll(pathname.endsWith('/revoke') ? 'host revoked' : 'host secret rotated')
       }
       sendJson(res, r.status || (r.ok ? 200 : 400), r)
       return true
@@ -1360,7 +1709,7 @@ export function createGatewayServer({
         return true
       }
       if (user.disabled) {
-        rooms.get(user.slug)?.kickAll('account disabled by admin')
+        kickUserHosts(user.email, 'account disabled by admin')
       }
       sendJson(res, 200, { ok: true, slug: user.slug, disabled: user.disabled }, secHeaders)
       return true
@@ -1374,11 +1723,13 @@ export function createGatewayServer({
       let body
       try { body = await readJsonBody(req) } catch { return sendJson(res, 400, { ok: false, error: 'invalid_json' }, secHeaders), true }
       const slug = String(body.slug || '').trim().toLowerCase()
-      const room = rooms.get(slug)
-      if (room) {
-        room.kickAll('kicked by admin')
-        accountStore.recordEvent('admin_kick', { slug, ip: remoteIp })
+      const target = accountStore.getUserBySlug(slug)
+      if (target) {
+        kickUserHosts(target.email, 'kicked by admin')
+      } else {
+        rooms.get(slug)?.kickAll('kicked by admin')
       }
+      accountStore.recordEvent('admin_kick', { slug, ip: remoteIp })
       sendJson(res, 200, { ok: true, slug }, secHeaders)
       return true
     }
@@ -1439,7 +1790,10 @@ export function createGatewayServer({
       || url.pathname === '/login'
       || url.pathname === '/register'
       || url.pathname === '/reset'
+      || url.pathname === '/devices'
+      || url.pathname === '/account'
       || url.pathname.startsWith('/api/auth/')
+      || url.pathname.startsWith('/api/account/')
     ) {
       handleControlRoutes(req, res, url).then((handled) => {
         if (!handled) sendJson(res, 404, { error: 'not_found' })
@@ -1450,8 +1804,16 @@ export function createGatewayServer({
       return
     }
 
-    const resolved = resolveInboundHost(req, url)
+    const resolved = resolveInboundHost(req, url, {
+      resolveHostId: (id) => accountStore.findHostByHostId(id)?.host?.hostId || '',
+    })
     if (!resolved) {
+      // 已登录的账号直接进入「我的设备」，不再看落地页
+      if (req.method === 'GET' && url.pathname === '/' && currentUserEmail(req)) {
+        res.writeHead(302, { location: '/devices', 'cache-control': 'no-store' })
+        res.end()
+        return
+      }
       const accept = String(req.headers.accept || '')
       if (req.method === 'GET' && accept.includes('text/html')) {
         sendHtml(
@@ -1470,8 +1832,59 @@ export function createGatewayServer({
       return sendJson(res, 403, { error: 'account_disabled', hostId: resolved.hostId })
     }
 
+    // 网页已登录账号且绑定多台设备时，访问账号总路径 /<accountSlug> 直接跳到多设备远控列表 /devices
+    if (
+      acct
+      && req.method === 'GET'
+      && String(req.headers.accept || '').includes('text/html')
+      && (url.pathname === `/${acct.slug}` || url.pathname === `/${acct.slug}/`)
+      && currentUserEmail(req) === acct.email
+      && Array.isArray(acct.hosts)
+      && acct.hosts.length > 1
+    ) {
+      res.writeHead(302, { location: '/devices', 'cache-control': 'no-store' })
+      res.end()
+      return
+    }
+
     const room = getRoom(resolved.hostId)
-    const upstreamPath = stripHostPrefixPath(url.pathname, resolved.hostId, resolved.stripHostPrefix)
+
+    // 浏览器直接打开设备入口 /<账号>/remoteN：严格模式下宿主机不下发明文解锁页，
+    // 由网关给出落地页（无任何密钥），避免用户看到裸 403 JSON。
+    const entryPath = resolved.stripPrefix
+    const entryStats = room.getStatsSnapshot()
+    if (
+      req.method === 'GET'
+      && entryPath
+      && (url.pathname === entryPath || url.pathname === `${entryPath}/`)
+      && String(req.headers.accept || '').includes('text/html')
+      && (blindRelayOnly || !entryStats.online)
+    ) {
+      const found = accountStore.findHostByHostId(resolved.hostId)
+      const stats = entryStats
+      const deviceBase = String(publicUrl || requestOrigin(req) || '').replace(/\/+$/, '')
+      const clientUrl = clientEntryTemplate
+        ? clientEntryTemplate.replace(/\{hostId\}/g, encodeURIComponent(resolved.hostId)).replace(/\{host\}/g, encodeURIComponent(resolved.hostId))
+        : ''
+      sendHtml(res, 200, renderDeviceEntryPage({
+        hostId: resolved.hostId,
+        label: found?.host?.label || '设备',
+        accountSlug: found?.user?.slug || '',
+        online: Boolean(stats.online),
+        publicUrl: `${deviceBase}/${resolved.hostId}`,
+        clientUrl,
+        gatewayUrl: deviceBase,
+      }), {
+        'cache-control': 'no-store',
+        'referrer-policy': 'no-referrer',
+        'x-content-type-options': 'nosniff',
+        'x-frame-options': 'DENY',
+        'content-security-policy': "frame-ancestors 'none'",
+      })
+      return
+    }
+
+    const upstreamPath = stripHostPrefixPath(url.pathname, resolved.stripPrefix)
     room.handleHttp(req, res, url, {
       upstreamPath,
       setHostCookie: resolved.setHostCookie,
@@ -1488,7 +1901,10 @@ export function createGatewayServer({
     if (url.pathname.startsWith('/agent/')) {
       let hostId = ''
       try { hostId = decodeURIComponent(url.pathname.slice('/agent/'.length)) } catch {}
-      hostId = hostId.slice(0, 64)
+      hostId = hostId.replace(/\/+$/, '').slice(0, 96)
+      if (isValidHostId(hostId)) {
+        hostId = accountStore.findHostByHostId(hostId)?.host?.hostId || hostId
+      }
       if (!isValidHostId(hostId)) {
         socket.end('HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\n\r\n{"error":"bad_host_id"}')
         return
@@ -1533,7 +1949,9 @@ export function createGatewayServer({
     }
 
     // 2) 客户端入站 WS（如 /__dsh/ws）
-    const resolved = resolveInboundHost(req, url)
+    const resolved = resolveInboundHost(req, url, {
+      resolveHostId: (id) => accountStore.findHostByHostId(id)?.host?.hostId || '',
+    })
     if (!resolved) {
       socket.end('HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\n\r\n{"error":"missing_host"}')
       return
@@ -1544,12 +1962,30 @@ export function createGatewayServer({
       return
     }
     const room = getRoom(resolved.hostId)
-    const upstreamPath = stripHostPrefixPath(url.pathname, resolved.hostId, resolved.stripHostPrefix)
+    const upstreamPath = stripHostPrefixPath(url.pathname, resolved.stripPrefix)
     room.handleClientWsUpgrade(req, socket, head, url, {
       upstreamPath,
       setHostCookie: resolved.setHostCookie,
     })
   })
+
+  // HTTP 传输层低延迟与持久连接调优：复用反代 keep-alive 连接，关闭 Nagle，不截断长流式请求
+  server.keepAliveTimeout = 65_000
+  server.headersTimeout = 66_000
+  server.requestTimeout = 0
+  server.on('connection', (sock) => {
+    sock.setNoDelay?.(true)
+    sock.setKeepAlive?.(true, 15_000)
+  })
+
+  // 共享低开销保活巡检（每 15s）：原生 WS ping 保活 + 回收半开僵尸 Agent
+  const livenessTimer = setInterval(() => {
+    const now = Date.now()
+    for (const room of rooms.values()) {
+      room.sweepLiveness(now)
+    }
+  }, AGENT_PING_IDLE_MS)
+  livenessTimer.unref?.()
 
   const adminEnabled = adminPort !== null && adminPort !== undefined && adminPort !== '' && Number.isInteger(Number(adminPort)) && Number(adminPort) >= 0
   const adminServer = adminEnabled
@@ -1591,6 +2027,7 @@ export function createGatewayServer({
     },
     close() {
       return new Promise((resolve) => {
+        clearInterval(livenessTimer)
         for (const room of rooms.values()) {
           for (const a of [...room.allAgents]) {
             try { a.ws.close(1001, 'server shutdown') } catch {}
@@ -1643,6 +2080,7 @@ if (isMain) {
   const adminMaxFailures = Math.max(1, Number(process.env.DSH_ADMIN_MAX_FAILURES || 5))
   const dataDir = process.env.DSH_GATEWAY_DATA_DIR || join(homedir(), '.dsh-gateway-hub')
   const publicUrl = process.env.DSH_GATEWAY_PUBLIC_URL || ''
+  const clientUrlTemplate = process.env.DSH_GATEWAY_CLIENT_URL || ''
   const requireAccount = process.env.DSH_GATEWAY_REQUIRE_ACCOUNT !== '0'
     && process.env.DSH_GATEWAY_REQUIRE_ACCOUNT !== 'false'
   const randomSlug = process.env.DSH_GATEWAY_RANDOM_SLUG === '1'
@@ -1675,6 +2113,7 @@ if (isMain) {
     adminMaxFailures,
     dataDir,
     publicUrl,
+    clientUrlTemplate,
     requireAccount,
     randomSlug,
     blindRelayOnly,

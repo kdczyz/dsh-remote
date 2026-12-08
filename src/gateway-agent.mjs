@@ -16,16 +16,16 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { connectWebSocket } from './ws.mjs'
 
-const CHUNK_BYTES = 64 * 1024
+const CHUNK_BYTES = 128 * 1024
 const HIGH_PRIO_MAX_RES = 32 * 1024
 const GZIP_MIN_BYTES = 1024
-const GZIP_LEVEL = 4
-const BULK_BACKPRESSURE_BYTES = 256 * 1024
+const GZIP_LEVEL = 1
+const BULK_BACKPRESSURE_BYTES = 512 * 1024
 const HEARTBEAT_INTERVAL_MS = 15_000
 const HEARTBEAT_TIMEOUT_RT_MS = 45_000
 const HEARTBEAT_TIMEOUT_BULK_MS = 90_000
-const INITIAL_BACKOFF_MS = 300
-const MAX_BACKOFF_MS = 10_000
+const INITIAL_BACKOFF_MS = 200
+const MAX_BACKOFF_MS = 8_000
 const MAX_WS_QUEUE = 512
 const MAX_REQ_BODY_BYTES = 64 * 1024 * 1024
 
@@ -42,6 +42,12 @@ const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
 
 const STRICT_HTTP_WHITELIST = new Map([
   ['/__dsh/health', new Set(['GET', 'HEAD', 'OPTIONS'])],
+  // v2 端到端握手入口：只交换临时公钥，不含任何明文凭据，严格模式下必须放行
+  ['/__dsh/handshake', new Set(['GET', 'HEAD', 'POST', 'OPTIONS'])],
+  // v2 设备绑定 / 配对 / 挑战：与 v3 等价，只走端到端密文，不含明文口令
+  ['/__dsh/pair', new Set(['POST', 'OPTIONS'])],
+  ['/__dsh/challenge', new Set(['POST', 'OPTIONS'])],
+  ['/__dsh/bind', new Set(['POST', 'OPTIONS'])],
   ['/__dsh/v3/pair', new Set(['POST', 'OPTIONS'])],
   ['/__dsh/v3/challenge', new Set(['POST', 'OPTIONS'])],
   ['/__dsh/v3/bind', new Set(['POST', 'OPTIONS'])],
@@ -74,20 +80,23 @@ export function isAgentAllowedStrictHttpPath(rawPath, method = 'GET', headers = 
   }
   if (hasForbiddenSecretQuery(parsed)) return false
   const upperMethod = String(method || 'GET').toUpperCase()
-  const allowedMethods = STRICT_HTTP_WHITELIST.get(parsed.pathname)
-  if (allowedMethods) {
-    return allowedMethods.has(upperMethod)
+
+  // 与宿主机一致的严格零知识策略：只挡明文业务接口与带口令的 connect，
+  // HTML/静态资源放行，让浏览器加载宿主机自己的零知识解锁页（E2EE v2 前端壳）。
+  if (parsed.pathname === '/__dsh/connect' || parsed.pathname.startsWith('/__dsh/connect/')) {
+    if (allowConnectHtml) {
+      const accept = String(headers?.accept || headers?.Accept || '').toLowerCase()
+      return upperMethod === 'GET' && parsed.search === '' && accept.includes('text/html')
+    }
+    return false
   }
-  if (allowConnectHtml && parsed.pathname === '/__dsh/connect') {
-    const accept = String(headers?.accept || headers?.Accept || '').toLowerCase()
-    return upperMethod === 'GET' && parsed.search === '' && accept.includes('text/html')
-  }
-  return false
+  if (parsed.pathname === '/api' || parsed.pathname.startsWith('/api/')) return false
+  if (parsed.pathname === '/botmode/api' || parsed.pathname.startsWith('/botmode/api/')) return false
+  if (parsed.pathname === '/gw' || parsed.pathname.startsWith('/gw/')) return false
+  if (parsed.pathname.startsWith('/__dsh/e2e') && upperMethod !== 'POST' && upperMethod !== 'OPTIONS') return false
+  return true
 }
 
-/**
- * 宿主机 Agent 本地严格零知识 WebSocket 白名单：仅允许 `/__dsh/ws` 密文通道。
- */
 export function isAgentAllowedStrictWsPath(rawPath) {
   const raw = String(rawPath || '/')
   if (raw.includes('\0') || /(^|\/)\.\.(\/|$)/.test(raw)) return false
@@ -208,9 +217,10 @@ export function createGatewayAgent({
 
   const laneNames = Array.isArray(lanes) && lanes.length > 0 ? [...new Set(lanes)] : ['rt', 'bulk']
   const wssUrl = toWssAgentUrl(gatewayUrl, hostId)
-  const localHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, keepAliveMsecs: 30_000 })
+  const localHttpAgent = new http.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 16, keepAliveMsecs: 30_000 })
   const bridges = new Map() // id -> { ws, queue, open, closed }
   const incomingReqs = new Map() // id -> { method, path, headers, chunks, totalBytes }
+  const activeReqs = new Map() // id -> { req, cancel }
 
   let stopped = false
   let reconnects = 0
@@ -235,12 +245,31 @@ export function createGatewayAgent({
 
   const clearLaneQueues = (lane) => {
     lane.highQueue = []
+    lane.highHead = 0
     lane.bulkQueue = []
+    lane.bulkHead = 0
     lane.draining = false
     if (lane.drainTimer) {
       clearTimeout(lane.drainTimer)
       lane.drainTimer = null
     }
+  }
+
+  const popQueue = (arr, headKey, lane) => {
+    const idx = lane[headKey]
+    const item = arr[idx]
+    arr[idx] = undefined
+    const next = idx + 1
+    if (next >= arr.length) {
+      arr.length = 0
+      lane[headKey] = 0
+    } else if (next >= 64 && next * 2 >= arr.length) {
+      arr.splice(0, next)
+      lane[headKey] = 0
+    } else {
+      lane[headKey] = next
+    }
+    return item
   }
 
   const scheduleLaneDrain = (lane) => {
@@ -256,15 +285,16 @@ export function createGatewayAgent({
       clearLaneQueues(lane)
       return
     }
-    // 高优先级帧（ping、控制帧、实时 WS、小接口）始终优先下发
-    while (lane.highQueue.length > 0) {
-      const item = lane.highQueue.shift()
+    // 高优先级帧（ping、控制帧、实时 WS、小接口）始终优先零延迟下发
+    while (lane.highHead < lane.highQueue.length) {
+      const item = popQueue(lane.highQueue, 'highHead', lane)
       if (item.bin) ws.sendBinary(item.data)
       else ws.sendText(item.data)
     }
-    // 大包分片受内核 TCP 发送缓冲区背压控制（≤ 256KB），避免 4MB JS/CSS 把 ping 与高优帧堵死在发送队列尾部导致假心跳超时
-    if (lane.bulkQueue.length > 0) {
-      const bufferedBytes = Number(ws.socket?.writableLength || 0)
+    // 大包分片受内核 TCP 发送缓冲区背压控制（≤ 512KB）：吞吐拉满同时不阻塞高优帧与心跳
+    let bulkSent = 0
+    while (lane.bulkHead < lane.bulkQueue.length && bulkSent < 4) {
+      const bufferedBytes = ws.bufferedAmount
       if (bufferedBytes > BULK_BACKPRESSURE_BYTES) {
         if (!lane.drainTimer) {
           const resume = () => {
@@ -280,17 +310,19 @@ export function createGatewayAgent({
             lane.drainTimer = null
             ws.socket?.removeListener?.('drain', resume)
             scheduleLaneDrain(lane)
-          }, 80)
+          }, 50)
           lane.drainTimer.unref?.()
         }
         return
       }
-      const item = lane.bulkQueue.shift()
+      const item = popQueue(lane.bulkQueue, 'bulkHead', lane)
       if (item.bin) ws.sendBinary(item.data)
       else ws.sendText(item.data)
       lane.lastDrainAt = Date.now()
+      bulkSent += 1
+      if (lane.highHead < lane.highQueue.length) break
     }
-    if (lane.highQueue.length > 0 || lane.bulkQueue.length > 0) {
+    if (lane.highHead < lane.highQueue.length || lane.bulkHead < lane.bulkQueue.length) {
       scheduleLaneDrain(lane)
     }
   }
@@ -418,6 +450,10 @@ export function createGatewayAgent({
     headers['x-dsh-untrusted-relay'] = '1'
     headers['x-dsh-e2e-enforced'] = currentE2eStrict ? 'strict' : 'optional'
 
+    let cancelled = false
+    let activeRes = null
+    let activeGzip = null
+
     const req = http.request(
       {
         host: localHost,
@@ -428,6 +464,11 @@ export function createGatewayAgent({
         headers,
       },
       (res) => {
+        activeRes = res
+        if (cancelled) {
+          try { res.destroy() } catch {}
+          return
+        }
         const status = res.statusCode || 200
         const outHeaders = sanitizeResponseHeaders(res.headers)
         const streamNow = shouldStreamImmediately(outHeaders)
@@ -439,6 +480,7 @@ export function createGatewayAgent({
         let bufferedLen = 0
 
         const sendRawChunks = (buf) => {
+          if (cancelled) return
           for (let off = 0; off < buf.length; off += CHUNK_BYTES) {
             const slice = buf.subarray(off, Math.min(off + CHUNK_BYTES, buf.length))
             enqueueBin(ws, encodeBinFrame(BIN_TYPE.RES_CHUNK, { id }, slice), false)
@@ -446,31 +488,34 @@ export function createGatewayAgent({
         }
 
         const startStream = (useGzip) => {
-          if (streaming) return
+          if (streaming || cancelled) return
           streaming = true
           if (useGzip) {
             outHeaders['content-encoding'] = 'gzip'
             delete outHeaders['content-length']
             sendJson(ws, { type: 'res-start', id, status, headers: outHeaders }, false)
             gzipStream = createGzip({ level: GZIP_LEVEL })
+            activeGzip = gzipStream
             gzipStream.on('data', (gzChunk) => {
               sendRawChunks(Buffer.isBuffer(gzChunk) ? gzChunk : Buffer.from(gzChunk))
             })
             gzipStream.on('end', () => {
-              sendJson(ws, { type: 'res-end', id }, false)
+              activeReqs.delete(id)
+              if (!cancelled) sendJson(ws, { type: 'res-end', id }, false)
             })
             gzipStream.on('error', (err) => {
-              sendJson(ws, { type: 'res-end', id, error: String(err?.message || err) }, false)
+              activeReqs.delete(id)
+              if (!cancelled) sendJson(ws, { type: 'res-end', id, error: String(err?.message || err) }, false)
             })
             if (buffered.length > 0) {
-              gzipStream.write(Buffer.concat(buffered))
+              gzipStream.write(Buffer.concat(buffered, bufferedLen))
               buffered = []
               bufferedLen = 0
             }
           } else {
             sendJson(ws, { type: 'res-start', id, status, headers: outHeaders }, false)
             if (buffered.length > 0) {
-              sendRawChunks(Buffer.concat(buffered))
+              sendRawChunks(Buffer.concat(buffered, bufferedLen))
               buffered = []
               bufferedLen = 0
             }
@@ -480,6 +525,7 @@ export function createGatewayAgent({
         if (streamNow) startStream(false)
 
         res.on('data', (chunk) => {
+          if (cancelled) return
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
           if (streaming) {
             if (gzipStream) gzipStream.write(buf)
@@ -492,11 +538,19 @@ export function createGatewayAgent({
         })
 
         res.on('end', () => {
+          if (cancelled) {
+            activeReqs.delete(id)
+            return
+          }
           if (streaming) {
             if (gzipStream) gzipStream.end()
-            else sendJson(ws, { type: 'res-end', id }, false)
+            else {
+              activeReqs.delete(id)
+              sendJson(ws, { type: 'res-end', id }, false)
+            }
           } else {
-            let total = buffered.length > 0 ? Buffer.concat(buffered) : Buffer.alloc(0)
+            activeReqs.delete(id)
+            let total = buffered.length === 1 ? buffered[0] : (buffered.length > 1 ? Buffer.concat(buffered, bufferedLen) : Buffer.alloc(0))
             if (canGzip && total.length >= GZIP_MIN_BYTES) {
               try {
                 const compressed = gzipSync(total, { level: GZIP_LEVEL })
@@ -513,6 +567,8 @@ export function createGatewayAgent({
         })
 
         res.on('error', (err) => {
+          activeReqs.delete(id)
+          if (cancelled) return
           if (streaming) {
             if (gzipStream) { try { gzipStream.destroy() } catch {} }
             sendJson(ws, { type: 'res-end', id, error: String(err?.message || err) }, false)
@@ -528,7 +584,20 @@ export function createGatewayAgent({
       },
     )
 
+    activeReqs.set(id, {
+      cancel() {
+        cancelled = true
+        activeReqs.delete(id)
+        try { activeGzip?.destroy() } catch {}
+        try { activeRes?.destroy() } catch {}
+        try { req.destroy() } catch {}
+      },
+    })
+
+    req.setNoDelay?.(true)
     req.on('error', (err) => {
+      activeReqs.delete(id)
+      if (cancelled) return
       const errBuf = Buffer.from(`origin error: ${String(err?.message || err)}`)
       enqueueBin(
         ws,
@@ -650,7 +719,7 @@ export function createGatewayAgent({
           method: meta.method,
           path: meta.path,
           headers: meta.headers,
-          bodyBuf: body.length > 0 ? Buffer.from(body) : null,
+          bodyBuf: body.length > 0 ? body : null,
         })
         return
       }
@@ -667,11 +736,11 @@ export function createGatewayAgent({
           )
           return
         }
-        entry.chunks.push(Buffer.from(body))
+        entry.chunks.push(body)
         return
       }
       if (type === BIN_TYPE.WS_BIN && meta?.id) {
-        pushWsToBridge(meta.id, true, Buffer.from(body))
+        pushWsToBridge(meta.id, true, body)
         return
       }
       return
@@ -739,6 +808,12 @@ export function createGatewayAgent({
       return
     }
 
+    if (msg.type === 'req-cancel' && msg.id) {
+      incomingReqs.delete(msg.id)
+      activeReqs.get(msg.id)?.cancel()
+      return
+    }
+
     if (msg.type === 'ws-open' && msg.id) {
       void openLocalWs(ws, msg)
       return
@@ -768,6 +843,10 @@ export function createGatewayAgent({
     }
     bridges.clear()
     incomingReqs.clear()
+    for (const active of [...activeReqs.values()]) {
+      try { active.cancel() } catch {}
+    }
+    activeReqs.clear()
     for (const lane of laneMap.values()) clearLaneQueues(lane)
   }
 
@@ -829,6 +908,7 @@ export function createGatewayAgent({
 
       ws.on('message', (payload, isText) => handleTunnelMessage(lane, ws, payload, isText))
       ws.on('pong', () => { lane.lastPongAt = Date.now() })
+      ws.on('ping', () => { lane.lastPongAt = Date.now() })
 
       const laneTimeoutMs = lane.name === 'bulk' ? HEARTBEAT_TIMEOUT_BULK_MS : HEARTBEAT_TIMEOUT_RT_MS
       lane.heartbeatTimer = setInterval(() => {
@@ -836,7 +916,7 @@ export function createGatewayAgent({
         const now = Date.now()
         // bulk 泳道正在大流量上行大文件时，若 TCP 缓冲区近期仍在持续 drain，不误判心跳超时
         const bulkActivelyDraining = lane.name === 'bulk'
-          && (lane.bulkQueue.length > 0 || Number(ws.socket?.writableLength || 0) > 0)
+          && (lane.bulkHead < lane.bulkQueue.length || ws.bufferedAmount > 0)
           && (now - lane.lastDrainAt < 30_000)
         if (!bulkActivelyDraining && now - lane.lastPongAt > laneTimeoutMs) {
           lastError = `${lane.name}: heartbeat timeout`
@@ -884,7 +964,8 @@ export function createGatewayAgent({
           return
         }
         lastError = `${lane.name}: closed (${code}${reason ? `: ${reason}` : ''})`
-        const delay = lane.backoffMs
+        const jitter = 0.8 + Math.random() * 0.4
+        const delay = Math.round(lane.backoffMs * jitter)
         lane.backoffMs = Math.min(lane.backoffMs * 2, MAX_BACKOFF_MS)
         scheduleLaneReconnect(lane, delay)
       })
@@ -898,7 +979,8 @@ export function createGatewayAgent({
       logger.error?.(`[agent:${lane.name}] connect failed: ${lastError}`)
       if (stopped) return
       const isAuthRejected = /\b403\b/.test(lastError)
-      const delay = isAuthRejected ? 30_000 : lane.backoffMs
+      const jitter = 0.8 + Math.random() * 0.4
+      const delay = isAuthRejected ? 30_000 : Math.round(lane.backoffMs * jitter)
       lane.backoffMs = Math.min(lane.backoffMs * 2, MAX_BACKOFF_MS)
       scheduleLaneReconnect(lane, delay)
     }
@@ -917,7 +999,9 @@ export function createGatewayAgent({
       reconnectTimer: null,
       drainTimer: null,
       highQueue: [],
+      highHead: 0,
       bulkQueue: [],
+      bulkHead: 0,
       draining: false,
     })
   }

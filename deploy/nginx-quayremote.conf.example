@@ -1,3 +1,15 @@
+map $http_upgrade $dsh_hub_conn_upgrade {
+    default upgrade;
+    ""      "";
+}
+
+upstream quayremote_hub {
+    server 127.0.0.1:44692 max_fails=0;
+    keepalive 64;
+    keepalive_requests 10000;
+    keepalive_timeout 60s;
+}
+
 server {
     listen 443 ssl;
     listen [::]:443 ssl;
@@ -8,16 +20,21 @@ server {
     ssl_certificate_key /path/to/privkey.pem;
     ssl_protocols       TLSv1.2 TLSv1.3;
     ssl_ciphers         HIGH:!aNULL:!MD5;
+    ssl_buffer_size     4k;
+
+    tcp_nodelay         on;
+    keepalive_timeout   65s;
+    keepalive_requests  10000;
 
     client_max_body_size 100m;
 
     location / {
-        proxy_pass http://127.0.0.1:44692;
+        proxy_pass http://quayremote_hub;
         proxy_http_version 1.1;
 
-        # WebSocket 全双工透传（支持 Agent 反向双泳道与客户端 /__dsh/ws）
+        # WebSocket 全双工透传（HTTP 走 keepalive 复用，WS 走 upgrade）
         proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
+        proxy_set_header Connection $dsh_hub_conn_upgrade;
 
         # 保留含端口号的原始 Host 与真实客户端 IP（供管理面板记录与路由使用）
         proxy_set_header Host $http_host;
@@ -28,7 +45,9 @@ server {
 
         # 关闭响应缓冲，保证 SSE 流式输出与大文件分块低延迟透传
         proxy_buffering off;
+        proxy_cache off;
         proxy_request_buffering off;
+        proxy_connect_timeout 5s;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
     }

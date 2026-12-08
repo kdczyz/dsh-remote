@@ -5,9 +5,9 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { createGatewayServer, decodeBinFrame, encodeBinFrame } from '../src/gateway-server.mjs'
+import { createGatewayServer, decodeBinFrame, encodeBinFrame, resolveInboundHost as resolveNodeInboundHost } from '../src/gateway-server.mjs'
 import { createGatewayAgent, isAgentAllowedStrictHttpPath, isAgentAllowedStrictWsPath } from '../src/gateway-agent.mjs'
-import { acceptUpgrade, connectWebSocket } from '../src/ws.mjs'
+import { acceptUpgrade, connectWebSocket, encodeFrame, FrameParser, OPCODE } from '../src/ws.mjs'
 import { HubAccountStore, validateAccountPassword, emailPrefixToSlugBase } from '../src/hub-accounts.mjs'
 import { ClientDeviceIdentity, HostIdentityStore, parsePairingFragment } from '../src/e2ee-identity.mjs'
 import { DshHub, resolveInboundHost } from '../workers/gateway-worker.js'
@@ -113,7 +113,8 @@ test('QuayRemote 独立中转服务：账号注册/找回、密码策略(至少9
     assert.equal(regRes.status, 201)
     const reg = await regRes.json()
     assert.equal(reg.user.slug, 'alice')
-    assert.equal(reg.user.publicUrl, 'https://quaybot.cc.cd/alice')
+    assert.equal(reg.user.publicUrl, 'https://quaybot.cc.cd/alice/remote1')
+    assert.equal(reg.user.accountUrl, 'https://quaybot.cc.cd/alice')
 
     // 3) Agent 双泳道连入并验证 HTTP + WS 透传与流量遥测
     agent = createGatewayAgent({
@@ -240,10 +241,29 @@ test('QuayRemote 独立中转服务：账号注册/找回、密码策略(至少9
     const edgeBlockedApi = await fetch(`${base}/alice/api/status`)
     assert.equal(edgeBlockedApi.status, 403)
     assert.equal((await edgeBlockedApi.json()).error, 'e2e_strict_required')
-    // 默认 allowConnectHtml=false 时，即使服务端未开 blindRelayOnly，宿主机 Agent 本地也会拦截 /__dsh/connect 防前端 MITM
+    // 严格模式下 HTML 放行（宿主机自己的零知识解锁页 = E2EE v2 前端壳），明文业务接口仍 403
+    const entryPage = await fetch(`${base}/alice`, { headers: { accept: 'text/html' } })
+    assert.equal(entryPage.status, 200)
+    assert.equal((await entryPage.text()).trim(), 'ok')
+    const entryDevicePage = await fetch(`${base}/alice/remote1`, { headers: { accept: 'text/html' } })
+    assert.equal(entryDevicePage.status, 200)
+    const entryApi = await fetch(`${base}/alice/api/status`, { headers: { accept: 'application/json' } })
+    assert.equal(entryApi.status, 403)
+    assert.equal((await entryApi.json()).error, 'e2e_strict_required')
+    const entryStatic = await fetch(`${base}/alice/assets/app.js`, { headers: { accept: '*/*' } })
+    assert.equal(entryStatic.status, 200)
+
+    // v2 端到端握手入口只交换临时公钥，严格模式下必须放行，否则旧客户端无法建立 E2EE 通道
+    const edgeHandshake = await fetch(`${base}/alice/__dsh/handshake`)
+    assert.equal(edgeHandshake.status, 200)
+    const edgeHandshakeDevice = await fetch(`${base}/alice/remote1/__dsh/handshake`)
+    assert.equal(edgeHandshakeDevice.status, 200)
+    const edgeHandshakeSecret = await fetch(`${base}/alice/__dsh/handshake?password=leak`)
+    assert.equal(edgeHandshakeSecret.status, 403)
+    // 严格模式下 /__dsh/connect（明文解锁页）一律拒绝：边缘先拦，Agent 本地也拦
     const agentBlockedHtml = await fetch(`${base}/alice/__dsh/connect`, { headers: { accept: 'text/html' } })
     assert.equal(agentBlockedHtml.status, 403)
-    assert.equal((await agentBlockedHtml.json()).error, 'e2e_strict_agent_blocked')
+    assert.ok(['e2e_strict_required', 'e2e_strict_agent_blocked'].includes((await agentBlockedHtml.json()).error))
 
     // 显式开启 allowConnectHtml=true 兼容旧版浏览器解锁页时，无密码 GET /__dsh/connect 放行
     agent.stop()
@@ -262,8 +282,9 @@ test('QuayRemote 独立中转服务：账号注册/找回、密码策略(至少9
       if (h.status === 200) break
       await new Promise((r) => setTimeout(r, 50))
     }
+    // 严格模式下边缘仍拒绝明文 connect（allowConnectHtml 只在非严格模式生效）
     const unlockHtml = await fetch(`${base}/alice/__dsh/connect`, { headers: { accept: 'text/html' } })
-    assert.equal(unlockHtml.status, 200)
+    assert.equal(unlockHtml.status, 403)
   } finally {
     try { agent?.stop() } catch {}
     await hub.close()
@@ -501,6 +522,13 @@ test('零知识安全加固：无明文 agentSecret 落盘、密钥轮换踢下�
 
 test('恶意中转服务器攻击模拟：绕过服务端拦截直接向 Agent 注入非 E2EE 请求，验证宿主机本地白名单强制拦截', async () => {
   assert.equal(isAgentAllowedStrictHttpPath('/__dsh/e2e', 'POST'), true)
+  assert.equal(isAgentAllowedStrictHttpPath('/__dsh/handshake', 'GET'), true)
+  assert.equal(isAgentAllowedStrictHttpPath('/__dsh/handshake', 'POST'), true)
+  assert.equal(isAgentAllowedStrictHttpPath('/__dsh/handshake?password=x', 'GET'), false)
+  assert.equal(isAgentAllowedStrictHttpPath('/', 'GET', { accept: 'text/html' }), true)
+  assert.equal(isAgentAllowedStrictHttpPath('/assets/app.js', 'GET'), true)
+  assert.equal(isAgentAllowedStrictHttpPath('/api/status', 'GET'), false)
+  assert.equal(isAgentAllowedStrictHttpPath('/__dsh/connect', 'GET', { accept: 'text/html' }), false)
   assert.equal(isAgentAllowedStrictHttpPath('/__dsh/e2e/../api/status', 'POST'), false)
   assert.equal(isAgentAllowedStrictHttpPath('/__dsh/e2e?token=leak', 'POST'), false)
   assert.equal(isAgentAllowedStrictHttpPath('/api/status', 'GET'), false)
@@ -889,5 +917,421 @@ test('端到端双向公钥认证与 AES-256-GCM 穿透盲中转：防中转窃�
     await new Promise((r) => dshHostServer.close(r))
     rmSync(dataDir, { recursive: true, force: true })
     rmSync(hostIdDir, { recursive: true, force: true })
+  }
+})
+
+test('多主机账号：登录后设备列表、点击跳转入口、独立通道密钥与吊销', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-hosts-'))
+  const sentEmails = []
+  const hub = createGatewayServer({
+    host: '127.0.0.1',
+    port: 0,
+    adminPort: 0,
+    adminHost: '127.0.0.1',
+    dataDir,
+    publicUrl: 'https://quaybot.cc.cd',
+    requireAccount: true,
+    turnstileSitekey: '0x4TEST_KEY',
+    turnstileSecret: '0x4TEST_SECRET',
+    turnstileVerifier: async () => ({ ok: true }),
+    adminPassword: 'UnitTestAdminPassword99',
+    sendMail: async (mail) => { sentEmails.push(mail) },
+    logger: silentLogger,
+  })
+  const addr = await hub.listen()
+  const base = `http://127.0.0.1:${addr.port}`
+  const wsBase = base.replace('http:', 'ws:')
+  let agentWs = null
+
+  try {
+    // 1) 注册并拿到用户会话 Cookie
+    await fetch(`${base}/api/auth/send-code`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'multi@example.com', purpose: 'register' }),
+    })
+    const regRes = await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'multi@example.com',
+        code: sentEmails[0].code,
+        password: 'MultiHost12345',
+        confirmPassword: 'MultiHost12345',
+        turnstileToken: 'ok',
+      }),
+    })
+    assert.equal(regRes.status, 201)
+    const reg = await regRes.json()
+    assert.equal(reg.user.hosts.length, 1)
+    assert.equal(reg.user.hosts[0].hostId, 'multi/remote1')
+    assert.equal(reg.user.hosts[0].deviceName, 'remote1')
+    assert.equal(reg.user.primaryHostId, 'multi')
+    const setCookies = typeof regRes.headers.getSetCookie === 'function'
+      ? regRes.headers.getSetCookie()
+      : [regRes.headers.get('set-cookie')]
+    const cookie = setCookies.map((c) => String(c).split(';')[0]).filter(Boolean).join('; ')
+    assert.match(cookie, /dsh_hub_user=/)
+    assert.doesNotMatch(cookie, /MultiHost12345/)
+
+    // 2) 未登录访问设备页 → 跳转登录；登录后 → 200 且含设备
+    const anonPage = await fetch(`${base}/devices`, { redirect: 'manual' })
+    assert.equal(anonPage.status, 302)
+    assert.equal(anonPage.headers.get('location'), '/auth?next=/devices')
+
+    const page = await fetch(`${base}/devices`, { headers: { cookie } })
+    assert.equal(page.status, 200)
+    const pageHtml = await page.text()
+    assert.match(pageHtml, /我的设备/)
+    assert.match(pageHtml, /multi/)
+
+    // 3) 设备列表 API：初始只有主设备且离线
+    const listRes = await fetch(`${base}/api/account/hosts`, { headers: { cookie } })
+    assert.equal(listRes.status, 200)
+    const list = await listRes.json()
+    assert.equal(list.hosts.length, 1)
+    assert.equal(list.hosts[0].online, false)
+    assert.equal(list.hosts[0].publicUrl, 'https://quaybot.cc.cd/multi/remote1')
+    assert.equal(list.hosts[0].entryUrl, 'https://quaybot.cc.cd/multi/remote1')
+
+    // 4) 无会话不能新增设备
+    const noSession = await fetch(`${base}/api/account/hosts`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ label: '越权设备' }),
+    })
+    assert.equal(noSession.status, 401)
+
+    // 5) 新增第二台主机：独立 hostId + 一次性密钥
+    const createRes = await fetch(`${base}/api/account/hosts`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({ label: '客厅主机' }),
+    })
+    assert.equal(createRes.status, 201)
+    const created = await createRes.json()
+    assert.equal(created.host.hostId, 'multi/remote2')
+    assert.equal(created.host.deviceName, 'remote2')
+    assert.equal(created.host.label, '客厅主机')
+    assert.match(created.agentSecret, /^[0-9a-f]{64}$/)
+
+    // 5.1) 路径解析：/<account>/remoteN 与旧版 /<account> 都指向同一台规范主机
+    const resolveHostId = (id) => hub.accountStore.findHostByHostId(id)?.host?.hostId || ''
+    const devRoute = resolveNodeInboundHost({ headers: {} }, new URL('https://quaybot.cc.cd/multi/remote2/__dsh/ws'), { resolveHostId })
+    assert.equal(devRoute.hostId, 'multi/remote2')
+    assert.equal(devRoute.stripPrefix, '/multi/remote2')
+    const legacyRoute = resolveNodeInboundHost({ headers: {} }, new URL('https://quaybot.cc.cd/multi/__dsh/ws'), { resolveHostId })
+    assert.equal(legacyRoute.hostId, 'multi/remote1')
+    assert.equal(legacyRoute.stripPrefix, '/multi')
+
+    // 6) 用新设备密钥接入 Agent → 列表显示在线，页面含该设备入口
+    agentWs = await connectWebSocket(`${wsBase}/agent/${created.host.hostId}`, {
+      headers: { 'X-Agent-Secret': created.agentSecret, 'X-Agent-Lane': 'rt' },
+    })
+    const onlineList = await (await fetch(`${base}/api/account/hosts`, { headers: { cookie } })).json()
+    const second = onlineList.hosts.find((h) => h.hostId === created.host.hostId)
+    assert.equal(second.online, true)
+    assert.ok(second.agentConns >= 1)
+    const pageAfter = await (await fetch(`${base}/devices`, { headers: { cookie } })).text()
+    assert.match(pageAfter, new RegExp(created.host.hostId))
+
+    // 7) 轮换该设备密钥 → 旧密钥被拒绝，新密钥可接入
+    const rotateRes = await fetch(`${base}/api/account/hosts/rotate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({ hostId: created.host.hostId }),
+    })
+    assert.equal(rotateRes.status, 200)
+    const rotated = await rotateRes.json()
+    assert.notEqual(rotated.agentSecret, created.agentSecret)
+    await assert.rejects(
+      () => connectWebSocket(`${wsBase}/agent/${created.host.hostId}`, {
+        headers: { 'X-Agent-Secret': created.agentSecret },
+      }),
+      (err) => /\b403\b/.test(String(err?.message ?? err)),
+    )
+
+    // 8) 吊销第二台设备；最后一台不允许吊销
+    const revokeRes = await fetch(`${base}/api/account/hosts/revoke`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({ hostId: created.host.hostId }),
+    })
+    assert.equal(revokeRes.status, 200)
+    const afterRevoke = await (await fetch(`${base}/api/account/hosts`, { headers: { cookie } })).json()
+    assert.equal(afterRevoke.hosts.length, 1)
+
+    const revokeLast = await fetch(`${base}/api/account/hosts/revoke`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({ hostId: 'multi/remote1' }),
+    })
+    assert.equal(revokeLast.status, 409)
+    assert.equal((await revokeLast.json()).error, 'last_host')
+
+    // 9) 退出登录后设备页回到登录页
+    const logout = await fetch(`${base}/api/account/logout`, { method: 'POST', headers: { cookie } })
+    assert.equal(logout.status, 200)
+    const cleared = typeof logout.headers.getSetCookie === 'function'
+      ? logout.headers.getSetCookie()
+      : [logout.headers.get('set-cookie')]
+    assert.match(String(cleared.join(';')), /dsh_hub_user=;/)
+
+    // 10) Electron 桌面端（dsh-app://app）内嵌 /auth 允许 iframe，外部域拒绝
+    const desktopEmbed = await fetch(`${base}/auth?embed=1&theme=dark&parentOrigin=${encodeURIComponent('dsh-app://app')}`)
+    assert.equal(desktopEmbed.status, 200)
+    assert.equal(desktopEmbed.headers.get('x-frame-options'), null)
+    assert.equal(desktopEmbed.headers.get('content-security-policy'), 'frame-ancestors dsh-app://app dsh-app:')
+    const desktopHtml = await desktopEmbed.text()
+    assert.match(desktopHtml, /"targetOrigin":"dsh-app:\/\/app"/)
+
+    const evilEmbed = await fetch(`${base}/auth?embed=1&parentOrigin=${encodeURIComponent('https://evil.example')}`)
+    assert.equal(evilEmbed.status, 200)
+    assert.equal(evilEmbed.headers.get('x-frame-options'), 'DENY')
+    assert.equal(evilEmbed.headers.get('content-security-policy'), "frame-ancestors 'none'")
+  } finally {
+    try { agentWs?.close(1000, 'test done') } catch {}
+    await hub.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('多设备自动登记：同账号多台插件登录自动分配 remote1/remote2 互不顶号，同机重登复用，网页访问总路径跳设备列表', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-enroll-'))
+  const sentEmails = []
+  const hub = createGatewayServer({
+    host: '127.0.0.1',
+    port: 0,
+    adminPort: null,
+    dataDir,
+    publicUrl: 'https://quaybot.cc.cd',
+    requireAccount: true,
+    sendMail: async (m) => { sentEmails.push(m) },
+    logger: silentLogger,
+  })
+  const addr = await hub.listen()
+  const base = `http://127.0.0.1:${addr.port}`
+  const wsBase = base.replace(/^http/, 'ws')
+  let wsLinux = null
+  let wsMac = null
+  try {
+    // 1) Linux 主机注册并在线占用 remote1
+    await fetch(`${base}/api/auth/send-code`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'owner@example.com', purpose: 'register' }),
+    })
+    const regRes = await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'owner@example.com',
+        code: sentEmails[0].code,
+        password: 'Password1234',
+        confirmPassword: 'Password1234',
+        registerDevice: true,
+        deviceKey: 'dev_linux_host_1',
+        deviceLabel: 'Ubuntu-Server',
+      }),
+    })
+    assert.equal(regRes.status, 201)
+    const reg = await regRes.json()
+    assert.equal(reg.user.hostId, 'owner/remote1')
+    assert.equal(reg.user.deviceLabel, 'Ubuntu-Server')
+
+    wsLinux = await connectWebSocket(`${wsBase}/agent/${reg.user.hostId}`, {
+      headers: { 'X-Agent-Secret': reg.user.agentSecret, 'X-Agent-Lane': 'rt' },
+    })
+
+    // 2) Mac 主机用同一账号在通道二登录：自动新增 owner/remote2，不踢掉在线的 owner/remote1
+    const macLoginRes = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'owner@example.com',
+        password: 'Password1234',
+        registerDevice: true,
+        deviceKey: 'dev_mac_laptop_2',
+        deviceLabel: 'My-MacBook',
+      }),
+    })
+    assert.equal(macLoginRes.status, 200)
+    const macLogin = await macLoginRes.json()
+    assert.equal(macLogin.user.hostId, 'owner/remote2')
+    assert.equal(macLogin.user.deviceCreated, true)
+    assert.equal(macLogin.user.deviceLabel, 'My-MacBook')
+    assert.equal(macLogin.user.publicUrl, 'https://quaybot.cc.cd/owner/remote2')
+    assert.match(macLogin.user.agentSecret, /^[0-9a-f]{64}$/)
+
+    // 验证 Linux 主机仍在线（没有被顶掉）
+    const cookie = (macLoginRes.headers.getSetCookie?.()[0] || '').split(';')[0]
+    wsMac = await connectWebSocket(`${wsBase}/agent/${macLogin.user.hostId}`, {
+      headers: { 'X-Agent-Secret': macLogin.user.agentSecret, 'X-Agent-Lane': 'rt' },
+    })
+    const listBoth = await (await fetch(`${base}/api/account/hosts`, { headers: { cookie } })).json()
+    assert.equal(listBoth.hosts.length, 2)
+    assert.equal(listBoth.hosts.find((h) => h.hostId === 'owner/remote1')?.online, true)
+    assert.equal(listBoth.hosts.find((h) => h.hostId === 'owner/remote2')?.online, true)
+
+    // 3) Mac 主机再次用相同 deviceKey 登录：复用 owner/remote2，不创建 remote3
+    const macReloginRes = await fetch(`${base}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'owner@example.com',
+        password: 'Password1234',
+        registerDevice: true,
+        deviceKey: 'dev_mac_laptop_2',
+        deviceLabel: 'My-MacBook',
+      }),
+    })
+    assert.equal(macReloginRes.status, 200)
+    const macRelogin = await macReloginRes.json()
+    assert.equal(macRelogin.user.hostId, 'owner/remote2')
+    assert.equal(macRelogin.user.deviceCreated, false)
+    assert.equal(macRelogin.user.hosts.length, 2)
+    assert.equal(macRelogin.user.hosts.find((h) => h.hostId === 'owner/remote1')?.online, true)
+
+    // 4) 网页改名 + 已登录浏览器访问账号总路径 /owner 自动跳到多设备列表 /devices
+    const renameRes = await fetch(`${base}/api/account/hosts/rename`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({ hostId: 'owner/remote2', label: '书房 MacBook' }),
+    })
+    assert.equal(renameRes.status, 200)
+    assert.equal((await renameRes.json()).host.label, '书房 MacBook')
+
+    const acctPage = await fetch(`${base}/owner`, {
+      headers: { cookie, accept: 'text/html' },
+      redirect: 'manual',
+    })
+    assert.equal(acctPage.status, 302)
+    assert.equal(acctPage.headers.get('location'), '/devices')
+  } finally {
+    try { wsLinux?.close(1000, 'test done') } catch {}
+    try { wsMac?.close(1000, 'test done') } catch {}
+    await hub.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('高性能传输层：32位字长掩码/分片无损解析、小包 E2EE 走 rt 低延迟泳道、流式禁缓冲与僵尸 Agent 回收', async () => {
+  // 1) 验证 FrameParser O(N) 分片队列与 32 位字长 XOR 掩码在各种边界长度下的字节级无损性
+  const parser = new FrameParser({ expectMasked: true })
+  const lengths = [0, 1, 3, 4, 7, 125, 126, 127, 4099, 65535, 65536, 300 * 1024 + 13]
+  for (const len of lengths) {
+    const raw = Buffer.allocUnsafe(len)
+    for (let i = 0; i < len; i += 1) raw[i] = (i * 31 + 17) & 0xff
+    const framed = encodeFrame({ opcode: OPCODE.BINARY, payload: raw, mask: true })
+    // 故意按奇数字节分片喂入，覆盖跨 chunk 头部与跨 chunk 载荷路径
+    const received = []
+    for (let off = 0; off < framed.length; off += 137) {
+      received.push(...parser.push(framed.subarray(off, Math.min(off + 137, framed.length))))
+    }
+    assert.equal(received.length, 1, `length=${len}`)
+    assert.equal(Buffer.compare(received[0].payload, raw), 0, `payload mismatch at length=${len}`)
+  }
+
+  // 2) 验证双泳道并行传输（大响应流式 x-accel-buffering: no + 小包 /__dsh/e2e 低延迟）与僵尸连接回收
+  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-perf-'))
+  const bigBody = Buffer.alloc(1024 * 1024, 0x5a)
+  const localSrv = http.createServer((req, res) => {
+    if (req.url === '/big') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' })
+      res.end(bigBody)
+      return
+    }
+    if (req.url === '/__dsh/e2e' && req.method === 'POST') {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        res.writeHead(200, { 'content-type': 'application/octet-stream' })
+        res.end(Buffer.concat(chunks))
+      })
+      return
+    }
+    res.writeHead(200, { 'content-type': 'text/plain' })
+    res.end('ok')
+  })
+  await new Promise((r) => localSrv.listen(0, '127.0.0.1', r))
+  const localPort = localSrv.address().port
+
+  const sentEmails = []
+  const hub = createGatewayServer({
+    host: '127.0.0.1',
+    port: 0,
+    adminPort: null,
+    dataDir,
+    publicUrl: 'https://quaybot.cc.cd',
+    requireAccount: true,
+    sendMail: async (m) => { sentEmails.push(m) },
+    logger: silentLogger,
+  })
+  const addr = await hub.listen()
+  const base = `http://127.0.0.1:${addr.port}`
+  let agent = null
+  try {
+    await fetch(`${base}/api/auth/send-code`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'fast@example.com', purpose: 'register' }),
+    })
+    const reg = await (await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'fast@example.com',
+        code: sentEmails[0].code,
+        password: 'Password1234',
+        confirmPassword: 'Password1234',
+      }),
+    })).json()
+
+    agent = createGatewayAgent({
+      gatewayUrl: base,
+      hostId: 'fast/remote1',
+      secret: reg.user.agentSecret,
+      localPort,
+      e2eStrict: false,
+      logger: silentLogger,
+    })
+    agent.start()
+    for (let i = 0; i < 40; i += 1) {
+      if (hub.describe().agentConns >= 2) break
+      await new Promise((r) => setTimeout(r, 30))
+    }
+    assert.equal(hub.describe().agentConns, 2)
+
+    // 并发 1MB 大流 + 10 次小包 E2EE 请求
+    const smallPayload = Buffer.from('small-e2e-interactive-packet')
+    const [bigRes, ...smallResList] = await Promise.all([
+      fetch(`${base}/fast/remote1/big`),
+      ...Array.from({ length: 10 }, () => fetch(`${base}/fast/remote1/__dsh/e2e`, {
+        method: 'POST',
+        body: smallPayload,
+      })),
+    ])
+    assert.equal(bigRes.status, 200)
+    assert.equal(bigRes.headers.get('x-accel-buffering'), 'no')
+    const gotBig = Buffer.from(await bigRes.arrayBuffer())
+    assert.equal(Buffer.compare(gotBig, bigBody), 0)
+    for (const sr of smallResList) {
+      assert.equal(sr.status, 200)
+      assert.equal(Buffer.compare(Buffer.from(await sr.arrayBuffer()), smallPayload), 0)
+    }
+
+    // 僵尸连接超时回收测试：模拟 rt 泳道超过 65s 无任何活动，sweepLiveness 自动驱逐
+    const room = hub.rooms.get('fast/remote1')
+    const rtAgent = [...room.agentsByLane.get('rt')][0]
+    assert.ok(rtAgent)
+    rtAgent.lastActivityAt = Date.now() - 80_000
+    room.sweepLiveness(Date.now())
+    await new Promise((r) => setTimeout(r, 200))
+    assert.equal(rtAgent.ws.closed, true)
+  } finally {
+    try { agent?.stop() } catch {}
+    await hub.close()
+    await new Promise((r) => localSrv.close(r))
+    rmSync(dataDir, { recursive: true, force: true })
   }
 })

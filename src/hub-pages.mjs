@@ -23,9 +23,15 @@ export function renderAuthPage({
   randomSlug = false,
   theme = 'dark',
   initialMode = 'login',
+  deviceKey = '',
+  deviceLabel = '',
+  nextPath = '/devices',
 } = {}) {
   const isLight = String(theme).toLowerCase() === 'light'
   const mode = ['login', 'register', 'reset'].includes(initialMode) ? initialMode : 'login'
+  const safeNext = String(nextPath || '').startsWith('/') && !String(nextPath || '').startsWith('//')
+    ? String(nextPath)
+    : '/devices'
   const cfg = safeJsonForScript({
     sitekey: String(sitekey || ''),
     publicUrl: String(publicUrl || '').replace(/\/+$/, ''),
@@ -34,6 +40,9 @@ export function renderAuthPage({
     randomSlug: Boolean(randomSlug),
     theme: isLight ? 'light' : 'dark',
     initialMode: mode,
+    deviceKey: String(deviceKey || ''),
+    deviceLabel: String(deviceLabel || ''),
+    nextPath: safeNext,
   })
 
   return `<!doctype html>
@@ -284,6 +293,10 @@ export function renderAuthPage({
       word-break: break-all;
     }
     .hidden { display: none !important; }
+    .succ-hosts { margin-top: 12px; display: grid; gap: 8px; }
+    .succ-host { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 11px; border: 1px solid var(--border); border-radius: 10px; background: var(--panel-2); }
+    .succ-host-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--text); }
+    .succ-host-label { font-size: 12px; color: var(--muted); }
   </style>
 </head>
 <body>
@@ -330,7 +343,7 @@ export function renderAuthPage({
           <input id="f-confirm" type="password" autocomplete="new-password" placeholder="请再次输入密码确认">
         </div>
 
-        <div id="rotate-group" class="field">
+        <div id="rotate-group" class="field" style="display:none;">
           <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-weight:500;line-height:1.45;">
             <input id="f-rotate-secret" type="checkbox" style="margin-top:2px;">
             <span>同时重置并签发全新通道密钥（仅首次绑定或更换宿主机时勾选；旧通道将立即下线）</span>
@@ -362,7 +375,11 @@ export function renderAuthPage({
       <div id="succ-email" style="font-size:12.5px;color:var(--muted);"></div>
       <div id="succ-url" class="success-url"></div>
       <div id="succ-note" style="font-size:12px;color:var(--muted);line-height:1.6;">已隔离同步中转路由信息（不包含账号密码）。请在宿主机本机独立管理 DSH 解锁密钥与授权设备。</div>
-      <button id="btn-resync" type="button" class="btn btn-secondary" style="margin-top:12px;">重新同步到插件</button>
+      <div id="succ-hosts" class="succ-hosts"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px;">
+        <a id="btn-devices" class="btn btn-primary" href="/devices" style="text-decoration:none;display:inline-flex;align-items:center;justify-content:center;">进入我的设备</a>
+        <button id="btn-resync" type="button" class="btn btn-secondary">重新同步到插件</button>
+      </div>
     </div>
   </div>
 
@@ -529,15 +546,48 @@ export function renderAuthPage({
       } catch {}
     }
 
-    function emitAuthSuccess(payload) {
+    function renderSuccessHosts(hosts) {
+      const box = $('succ-hosts');
+      if (!box) return;
+      if (!hosts.length) {
+        box.innerHTML = '<div class="succ-host-label">还没有绑定设备，进入设备页可新增主机。</div>';
+        return;
+      }
+      box.innerHTML = hosts.map((h) => {
+        const url = h.entryUrl || h.publicUrl || ('/' + h.hostId);
+        return '<div class="succ-host">'
+          + '<div><div class="succ-host-id">' + escHtml(h.hostId) + '</div>'
+          + '<div class="succ-host-label">' + escHtml(h.label || '设备') + '</div></div>'
+          + '<a class="btn btn-secondary" style="text-decoration:none;height:30px;padding:0 12px;font-size:12px;display:inline-flex;align-items:center;" href="' + escHtml(url) + '">打开</a>'
+          + '</div>';
+      }).join('');
+    }
+
+    function escHtml(str) {
+      return String(str == null ? '' : str).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    function emitAuthSuccess(payload, rawPassword) {
       lastSuccessPayload = payload;
+      // 独立浏览器访问：将登录密码仅保存在当前标签页 sessionStorage（不落盘、不上报），
+      // 跳转到「我的设备」点击任意主机时由宿主机 E2EE shim 自动完成零知识握手配对，无需二次输密码
+      if (!CFG.embed) {
+        try {
+          if (typeof rawPassword === 'string' && rawPassword.length > 0) {
+            sessionStorage.setItem('dsh_hub_web_pw_v1', rawPassword);
+          }
+        } catch {}
+        window.location.href = CFG.nextPath || '/devices';
+        return;
+      }
       $('auth-main').classList.add('hidden');
       $('success-panel').classList.add('show');
-      $('succ-email').textContent = '当前账号：' + payload.email;
+      $('succ-email').textContent = '当前账号：' + payload.email + (payload.hostId ? '（本机：' + payload.hostId + '）' : '');
       $('succ-url').textContent = payload.publicUrl;
-      if (!payload.agentSecretIssued) {
-        $('succ-note').textContent = '已登录中转账号（未轮换通道密钥，现有在线主机不受影响；密码未同步给 DSH）。';
-      }
+      renderSuccessHosts(payload.hosts || []);
+      $('succ-note').textContent = payload.deviceCreated
+        ? '已自动将本机加入账号设备列表并同步账号密码，正在刷新链接与二维码（不影响其他在线设备）。'
+        : '已登录中转账号并同步账号密码，正在刷新链接与二维码（不影响其他在线设备）。';
       if (CFG.embed && CFG.targetOrigin && window.parent && window.parent !== window) {
         window.parent.postMessage(payload, CFG.targetOrigin);
       } else {
@@ -630,9 +680,12 @@ export function renderAuthPage({
       const endpoint = mode === 'register'
         ? '/api/auth/register'
         : (mode === 'reset' ? '/api/auth/reset-password' : '/api/auth/login');
+      const enrollPayload = CFG.embed
+        ? { registerDevice: true, deviceKey: CFG.deviceKey || '', deviceLabel: CFG.deviceLabel || '' }
+        : {};
       const body = mode === 'login'
-        ? { email, password, turnstileToken: tsToken, rotateAgentSecret: Boolean(fRotateSecret && fRotateSecret.checked) }
-        : { email, code, password, confirmPassword, turnstileToken: tsToken };
+        ? { email, password, turnstileToken: tsToken, ...enrollPayload }
+        : { email, code, password, confirmPassword, turnstileToken: tsToken, ...enrollPayload };
 
       btnSubmit.disabled = true;
       const prevText = btnSubmit.textContent;
@@ -649,17 +702,22 @@ export function renderAuthPage({
           showMsg(data.message || data.error || '操作失败，请重试');
           return;
         }
-        // 严禁把明文账号密码回传给本地插件，彻底解耦中转密码与 DSH 解锁密钥
+        // 插件内嵌模式仅通过受限 targetOrigin 的本地 postMessage 将账号密码同步给本机宿主机（中转服务器永不落盘明文密码）
         emitAuthSuccess({
           type: 'dsh-hub-auth-success',
           email: data.user.email,
           slug: data.user.slug,
           hostId: data.user.hostId,
+          deviceLabel: data.user.deviceLabel || '',
+          deviceCreated: Boolean(data.user.deviceCreated),
           agentSecret: data.user.agentSecret || null,
           agentSecretIssued: Boolean(data.user.agentSecretIssued),
+          ...(CFG.embed && password ? { password } : {}),
           publicUrl: data.user.publicUrl,
+          accountUrl: data.user.accountUrl || null,
+          hosts: Array.isArray(data.user.hosts) ? data.user.hosts : [],
           gatewayUrl: data.user.gatewayUrl || CFG.publicUrl || window.location.origin,
-        });
+        }, password);
       } catch (err) {
         resetTurnstile();
         showMsg('请求失败：' + String(err && err.message || err));
@@ -1270,6 +1328,392 @@ export function renderAdminPage({ publicUrl = '', authenticated = false } = {}) 
     if (CFG.authenticated) {
       fetchOverview();
       startAuto();
+    }
+  </script>
+</body>
+</html>`
+}
+
+/**
+ * 我的设备（多主机）页面：登录后列出该账号下所有宿主机，点击即可跳转到对应设备的网页登录入口。
+ * 页面本身不含任何密钥；新增 / 轮换设备时下发的一次性 agentSecret 只在当次响应中出现。
+ */
+export function renderDevicesPage({ email = '', accountSlug = '', hosts = [], publicUrl = '', randomSlug = false } = {}) {
+  const cfg = safeJsonForScript({
+    email: String(email || ''),
+    accountSlug: String(accountSlug || ''),
+    hosts: Array.isArray(hosts) ? hosts : [],
+    publicUrl: String(publicUrl || '').replace(/\/+$/, ''),
+    randomSlug: Boolean(randomSlug),
+  })
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>我的设备 · QuayRemote</title>
+<style>
+  :root {
+    --bg: #0b101b; --panel: #131b2b; --panel-2: #0f1624; --border: #24314a;
+    --text: #f1f5f9; --muted: #94a3b8; --accent: #3b82f6; --ok: #34d399; --warn: #fbbf24; --danger: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; background: radial-gradient(1200px 600px at 50% -10%, #16233b 0%, var(--bg) 55%); color: var(--text); font-family: system-ui, -apple-system, "Segoe UI", "Noto Sans SC", sans-serif; padding: 28px 16px 48px; }
+  .wrap { width: 100%; max-width: 880px; margin: 0 auto; }
+  .topbar { display: flex; align-items: flex-start; justify-content: space-between; gap: 14px; flex-wrap: wrap; margin-bottom: 6px; }
+  h1 { font-size: 19px; margin: 0 0 6px; letter-spacing: .2px; }
+  .brand-badge { display: inline-block; font-size: 11px; padding: 3px 8px; border-radius: 999px; border: 1px solid #1e3a8a; color: #93c5fd; background: #0f1d33; vertical-align: middle; margin-left: 8px; }
+  .sub { color: var(--muted); font-size: 13px; line-height: 1.7; margin: 0 0 18px; }
+  .who { font-size: 12.5px; color: var(--muted); }
+  .summary { display: flex; gap: 10px; flex-wrap: wrap; margin: 0 0 16px; }
+  .kpi { flex: 1 1 150px; border: 1px solid var(--border); background: var(--panel); border-radius: 12px; padding: 12px 14px; }
+  .kpi-num { font-size: 22px; font-weight: 700; }
+  .kpi-label { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 0 0 14px; }
+  input[type="text"] { height: 36px; padding: 0 12px; border-radius: 9px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); font-size: 13px; outline: none; min-width: 200px; }
+  input[type="text"]:focus { border-color: #3b82f6; }
+  .btn { height: 36px; padding: 0 14px; border-radius: 9px; border: 1px solid var(--border); background: var(--panel-2); color: var(--text); font-size: 13px; cursor: pointer; }
+  .btn:hover { border-color: #3b82f6; }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .btn-ghost { background: transparent; }
+  .btn-danger { color: var(--danger); border-color: #7f1d1d; }
+  .grid { display: grid; gap: 10px; }
+  .host { border: 1px solid var(--border); background: var(--panel); border-radius: 14px; padding: 14px; display: grid; gap: 10px; }
+  .host-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .dot { width: 8px; height: 8px; border-radius: 999px; background: #475569; box-shadow: 0 0 0 3px rgba(71,85,105,.18); }
+  .dot.online { background: var(--ok); box-shadow: 0 0 0 3px rgba(52,211,153,.18); }
+  .host-label { font-size: 14px; font-weight: 600; }
+  .host-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); }
+  .state { font-size: 12px; color: var(--muted); margin-left: auto; }
+  .state.online { color: var(--ok); }
+  .host-url { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #93c5fd; word-break: break-all; }
+  .host-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .host-actions a.btn { text-decoration: none; display: inline-flex; align-items: center; }
+  .msg { margin-top: 14px; font-size: 12.5px; line-height: 1.6; color: var(--warn); min-height: 18px; }
+  .secret { margin-top: 14px; border: 1px solid #1e3a8a; background: #0f1d33; border-radius: 12px; padding: 14px; display: none; }
+  .secret.show { display: block; }
+  .secret-title { font-size: 13px; font-weight: 700; color: #93c5fd; margin-bottom: 6px; }
+  .secret code { display: block; margin: 8px 0; padding: 10px; border-radius: 8px; background: #0b1220; border: 1px solid #1e3a8a; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; word-break: break-all; color: #e2e8f0; }
+  .secret p { margin: 0; font-size: 12px; color: var(--muted); line-height: 1.65; }
+  .empty { border: 1px dashed var(--border); border-radius: 14px; padding: 22px; text-align: center; color: var(--muted); font-size: 13px; }
+  .foot { margin-top: 22px; font-size: 12px; color: var(--muted); line-height: 1.7; }
+  a { color: #93c5fd; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <div>
+      <h1>我的设备<span class="brand-badge">多主机隧道</span></h1>
+      <div class="who">当前账号：<span id="who">—</span></div>
+    </div>
+    <button id="btn-logout" class="btn btn-ghost" type="button">退出登录</button>
+  </div>
+  <p class="sub">同一账号可同时远控多台设备。在任意电脑的 DSH 插件「持久连接」中登录本账号，系统会自动把该设备加入此列表（互不顶号）；网页登录后点「进入远控」自动完成端到端加密解锁，无需二次输入密码。</p>
+
+  <div class="summary">
+    <div class="kpi"><div class="kpi-num" id="kpi-total">0</div><div class="kpi-label">已绑定设备</div></div>
+    <div class="kpi"><div class="kpi-num" id="kpi-online">0</div><div class="kpi-label">当前在线</div></div>
+    <div class="kpi"><div class="kpi-num" id="kpi-slug" style="font-size:14px;word-break:break-all;">—</div><div class="kpi-label">账号路径</div></div>
+  </div>
+
+  <div class="toolbar">
+    <input id="new-label" type="text" maxlength="40" placeholder="新设备名称，例如：客厅主机">
+    <button id="btn-create" class="btn btn-primary" type="button">新增设备</button>
+    <button id="btn-refresh" class="btn" type="button">刷新状态</button>
+  </div>
+
+  <div id="grid" class="grid"></div>
+
+  <div id="secret-box" class="secret">
+    <div class="secret-title">一次性通道密钥（只显示这一次）</div>
+    <code id="secret-value"></code>
+    <p>请立刻填入宿主机 Agent 的 <strong>DSH_GATEWAY_SECRET</strong>。服务端只保存 SHA-256 哈希，关闭本提示后无法再次查看；泄露后请立即在对应设备上轮换。</p>
+    <div style="margin-top:10px;"><button id="btn-copy-secret" class="btn" type="button">复制密钥</button></div>
+  </div>
+
+  <div id="msg" class="msg"></div>
+
+  <div class="foot">
+    宿主机启动示例：<br>
+    <code>DSH_GATEWAY_URL=${publicUrl || 'https://quaybot.cc.cd'} DSH_GATEWAY_HOST_ID=&lt;设备 ID&gt; DSH_GATEWAY_SECRET=&lt;通道密钥&gt; node src/gateway-agent.mjs &lt;home&gt; &lt;localPort&gt;</code><br>
+    账号密码与 DSH 解锁密钥完全隔离；中转服务器无法读取任何业务明文。
+  </div>
+</div>
+
+<script>
+  const CFG = ${cfg};
+  let hosts = Array.isArray(CFG.hosts) ? CFG.hosts.slice() : [];
+  let busy = false;
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+  function setMsg(text, tone) {
+    const el = $('msg');
+    el.textContent = text || '';
+    el.style.color = tone === 'ok' ? 'var(--ok)' : (tone === 'err' ? 'var(--danger)' : 'var(--warn)');
+  }
+
+  function render() {
+    $('who').textContent = CFG.email || '—';
+    $('kpi-total').textContent = String(hosts.length);
+    $('kpi-online').textContent = String(hosts.filter((h) => h.online).length);
+    $('kpi-slug').textContent = CFG.accountSlug ? ('/' + CFG.accountSlug) : (CFG.publicUrl ? CFG.publicUrl.replace(/^https?:\\/\\//, '') : '—');
+
+    const grid = $('grid');
+    if (!hosts.length) {
+      grid.innerHTML = '<div class="empty">还没有绑定设备。填写名称后点「新增设备」，把一次性密钥填进宿主机 Agent 即可上线。</div>';
+      return;
+    }
+    grid.innerHTML = hosts.map((h) => {
+      const url = h.entryUrl || h.publicUrl || ('/' + h.hostId);
+      return '<div class="host">'
+        + '<div class="host-head">'
+        + '<span class="dot ' + (h.online ? 'online' : '') + '"></span>'
+        + '<span class="host-label">' + esc(h.label || '设备') + '</span>'
+        + '<span class="host-id">' + esc(h.hostId) + '</span>'
+        + '<span class="state ' + (h.online ? 'online' : '') + '">' + (h.online ? '在线' : '离线') + '</span>'
+        + '</div>'
+        + '<div class="host-url">' + esc(url) + '</div>'
+        + '<div class="host-actions">'
+        + '<a class="btn btn-primary" href="' + esc(url) + '">进入远控</a>'
+        + '<button class="btn" type="button" data-act="copy" data-url="' + esc(url) + '">复制链接</button>'
+        + '<button class="btn" type="button" data-act="rename" data-host="' + esc(h.hostId) + '" data-label="' + esc(h.label || '') + '">改名</button>'
+        + '<button class="btn" type="button" data-act="rotate" data-host="' + esc(h.hostId) + '">轮换密钥</button>'
+        + '<button class="btn btn-danger" type="button" data-act="revoke" data-host="' + esc(h.hostId) + '">移除</button>'
+        + '</div>'
+        + '</div>';
+    }).join('');
+  }
+
+  async function api(path, options) {
+    const res = await fetch(path, Object.assign({ credentials: 'same-origin' }, options || {}));
+    let data = {};
+    try { data = await res.json(); } catch (e) { data = {}; }
+    if (!res.ok || data.ok === false) {
+      const err = new Error(data.message || data.error || ('HTTP ' + res.status));
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  async function refresh(silent) {
+    if (busy) return;
+    busy = true;
+    try {
+      const data = await api('/api/account/hosts');
+      hosts = data.hosts || [];
+      render();
+      if (!silent) setMsg('');
+    } catch (err) {
+      if (err.status === 401) { window.location.href = '/auth?next=/devices'; return; }
+      if (!silent) setMsg('刷新失败：' + err.message, 'err');
+    } finally {
+      busy = false;
+    }
+  }
+
+  function showSecret(hostId, secret) {
+    $('secret-value').textContent = 'DSH_GATEWAY_HOST_ID=' + hostId + '\\nDSH_GATEWAY_SECRET=' + secret;
+    $('secret-box').classList.add('show');
+    $('secret-box').scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  async function createHost() {
+    const label = ($('new-label').value || '').trim();
+    const btn = $('btn-create');
+    btn.disabled = true;
+    btn.textContent = '创建中…';
+    try {
+      const data = await api('/api/account/hosts', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ label }),
+      });
+      $('new-label').value = '';
+      showSecret(data.host.hostId, data.agentSecret);
+      setMsg('设备已创建，请把一次性密钥填入宿主机 Agent。', 'ok');
+      await refresh(true);
+    } catch (err) {
+      setMsg('新增失败：' + err.message, 'err');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '新增设备';
+    }
+  }
+
+  async function rotateHost(hostId) {
+    if (!window.confirm('轮换后旧密钥立即失效，该设备需要重新配置。继续？')) return;
+    try {
+      const data = await api('/api/account/hosts/rotate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ hostId }),
+      });
+      showSecret(data.hostId, data.agentSecret);
+      setMsg('已轮换密钥，旧连接已断开。', 'ok');
+      await refresh(true);
+    } catch (err) {
+      setMsg('轮换失败：' + err.message, 'err');
+    }
+  }
+
+  async function renameHost(hostId, currentLabel) {
+    const nextLabel = window.prompt('请输入新的设备名称（最多 40 字）：', currentLabel || '');
+    if (nextLabel === null) return;
+    const clean = nextLabel.trim();
+    if (!clean) {
+      setMsg('设备名称不能为空。', 'err');
+      return;
+    }
+    try {
+      await api('/api/account/hosts/rename', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ hostId, label: clean }),
+      });
+      setMsg('设备名称已更新。', 'ok');
+      await refresh(true);
+    } catch (err) {
+      setMsg('改名失败：' + err.message, 'err');
+    }
+  }
+
+  async function revokeHost(hostId) {
+    if (!window.confirm('移除后该设备无法再通过本账号接入。继续？')) return;
+    try {
+      await api('/api/account/hosts/revoke', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ hostId }),
+      });
+      setMsg('设备已移除。', 'ok');
+      await refresh(true);
+    } catch (err) {
+      setMsg('移除失败：' + err.message, 'err');
+    }
+  }
+
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      setMsg('已复制到剪贴板。', 'ok');
+    } catch (err) {
+      setMsg('复制失败，请手动选择文本。', 'err');
+    }
+  }
+
+  $('btn-create').addEventListener('click', createHost);
+  $('btn-refresh').addEventListener('click', () => refresh(false));
+  $('btn-copy-secret').addEventListener('click', () => copyText($('secret-value').textContent));
+  $('btn-logout').addEventListener('click', async () => {
+    try { sessionStorage.removeItem('dsh_hub_web_pw_v1'); } catch (e) {}
+    try { await api('/api/account/logout', { method: 'POST' }); } catch (e) {}
+    window.location.href = '/auth';
+  });
+  $('grid').addEventListener('click', (ev) => {
+    const btn = ev.target.closest('button[data-act]');
+    if (!btn) return;
+    const act = btn.dataset.act;
+    if (act === 'copy') copyText(btn.dataset.url);
+    else if (act === 'rename') renameHost(btn.dataset.host, btn.dataset.label);
+    else if (act === 'rotate') rotateHost(btn.dataset.host);
+    else if (act === 'revoke') revokeHost(btn.dataset.host);
+  });
+
+  render();
+  refresh(true);
+  setInterval(() => refresh(true), 5000);
+</script>
+</body>
+</html>`
+}
+
+
+/**
+ * 设备入口落地页：浏览器直接打开 /<账号>/remoteN 时展示。
+ * 严格零知识模式下宿主机不会下发明文解锁页，因此这里只给出状态、连接地址与客户端指引，不含任何密钥。
+ */
+export function renderDeviceEntryPage({
+  hostId = '',
+  label = '设备',
+  accountSlug = '',
+  online = false,
+  publicUrl = '',
+  clientUrl = '',
+  gatewayUrl = '',
+} = {}) {
+  const cfg = safeJsonForScript({
+    hostId: String(hostId || ''),
+    label: String(label || '设备'),
+    accountSlug: String(accountSlug || ''),
+    online: Boolean(online),
+    publicUrl: String(publicUrl || ''),
+    clientUrl: String(clientUrl || ''),
+    gatewayUrl: String(gatewayUrl || ''),
+  })
+
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${String(label || '设备')} · QuayRemote</title>
+<style>
+  :root { --bg:#0b101b; --panel:#131b2b; --panel-2:#0f1624; --border:#24314a; --text:#f1f5f9; --muted:#94a3b8; --accent:#3b82f6; --ok:#34d399; --warn:#fbbf24; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; background: radial-gradient(1200px 600px at 50% -10%, #16233b 0%, var(--bg) 55%); color:var(--text); font-family: system-ui,-apple-system,"Segoe UI","Noto Sans SC",sans-serif; display:grid; place-items:center; padding:24px; }
+  .card { width:100%; max-width:520px; background:var(--panel); border:1px solid var(--border); border-radius:16px; padding:22px; }
+  .head { display:flex; align-items:center; gap:10px; margin-bottom:6px; }
+  .dot { width:9px; height:9px; border-radius:999px; background:#475569; }
+  .dot.online { background:var(--ok); box-shadow:0 0 0 3px rgba(52,211,153,.18); }
+  h1 { font-size:18px; margin:0; }
+  .id { font-family: ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:var(--muted); margin:2px 0 14px; word-break:break-all; }
+  p { color:var(--muted); font-size:13px; line-height:1.7; margin:0 0 12px; }
+  .url { font-family: ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; color:#93c5fd; background:var(--panel-2); border:1px solid var(--border); border-radius:9px; padding:10px; word-break:break-all; }
+  .actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:14px; }
+  .btn { height:38px; padding:0 14px; border-radius:9px; border:1px solid var(--border); background:var(--panel-2); color:var(--text); font-size:13px; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; }
+  .btn:hover { border-color:var(--accent); }
+  .btn-primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  .note { margin-top:14px; font-size:12px; color:var(--warn); line-height:1.65; }
+  .back { margin-top:16px; font-size:12px; }
+  a { color:#93c5fd; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="head">
+      <span class="dot ${online ? 'online' : ''}" id="dot"></span>
+      <h1 id="label">${label}</h1>
+    </div>
+    <div class="id" id="host">${hostId}</div>
+    <p id="state">${online ? '设备在线，正在等待客户端建立端到端加密通道。' : '设备当前离线；请先在宿主机上启动 DSH 与中转 Agent。'}</p>
+    <div class="url" id="url">${publicUrl}</div>
+    <div class="actions">
+      <a id="open-client" class="btn btn-primary" href="${clientUrl || publicUrl}" style="${clientUrl ? '' : 'display:none;'}">用 DSH 客户端打开</a>
+      <button id="copy" class="btn" type="button">复制连接地址</button>
+      <a class="btn" href="/devices">我的设备</a>
+    </div>
+    <div class="note">严格零知识模式已开启：中转不会下发任何明文解锁页，浏览器无法直接登录 DSH。请用支持 E2EE v2 的 DSH 客户端打开上面的地址（客户端会在本地完成密钥绑定）。</div>
+    <div class="back"><a href="/auth">切换账号</a></div>
+  </div>
+  <script>
+    const CFG = ${cfg};
+    const $ = (id) => document.getElementById(id);
+    $('copy').addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(CFG.publicUrl || CFG.hostId);
+        $('copy').textContent = '已复制';
+      } catch (e) {
+        $('copy').textContent = '复制失败';
+      }
+    });
+    if (CFG.clientUrl) {
+      $('open-client').setAttribute('href', CFG.clientUrl);
+      $('open-client').style.display = 'inline-flex';
     }
   </script>
 </body>

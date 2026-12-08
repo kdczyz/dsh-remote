@@ -32,6 +32,8 @@ export const RESERVED_SLUGS = new Set([
   'robots',
   'plugins',
   'manifest',
+  'devices',
+  'account',
 ])
 
 const EMAIL_RE = /^[a-zA-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/
@@ -39,10 +41,23 @@ const CODE_TTL_MS = 10 * 60 * 1000
 const CODE_COOLDOWN_MS = 60 * 1000
 const CODE_MAX_TRIES = 5
 const ADMIN_COOKIE_TTL_MS = 24 * 60 * 60 * 1000
+const USER_COOKIE_TTL_MS = 12 * 60 * 60 * 1000
+const DEVICE_NAME_RE = /^remote[0-9]{1,3}$/
+const DEVICE_KEY_RE = /^[a-zA-Z0-9_-]{8,64}$/
+const MAX_HOSTS_PER_ACCOUNT = 10
 const DEFAULT_ADMIN_MAX_FAILURES = 5
 const MAX_RECENT_IPS = 20
 const MAX_SESSION_HISTORY = 40
 const MAX_EVENTS = 150
+
+function sanitizeDeviceKey(raw) {
+  const s = String(raw || '').trim()
+  return DEVICE_KEY_RE.test(s) ? s : ''
+}
+
+function sanitizeDeviceLabel(raw) {
+  return String(raw || '').replace(/[\r\n\t]+/g, ' ').trim().slice(0, 40)
+}
 
 function sha256Hex(text) {
   return createHash('sha256').update(String(text)).digest('hex')
@@ -196,8 +211,10 @@ export class HubAccountStore {
 
     /** @type {Map<string, object>} email -> userRecord */
     this.usersByEmail = new Map()
-    /** @type {Map<string, string>} slug -> email */
+    /** @type {Map<string, string>} hostId（含 <account>/remoteN）-> email */
     this.emailBySlug = new Map()
+    /** @type {Map<string, string>} account slug -> email */
+    this.emailByAccountSlug = new Map()
     /** @type {Map<string, { code: string, purpose: string, expiresAt: number, sentAt: number, tries: number }>} */
     this.codes = new Map()
     /** @type {Map<string, object>} slug -> persisted telemetry record */
@@ -234,8 +251,48 @@ export class HubAccountStore {
               delete rec.agentSecret
               scrubbedLegacyPlaintext = true
             }
+            // 多主机：兼容旧版单主机记录，自动补全 hosts 数组与设备名（remote1、remote2…）
+            if (!Array.isArray(rec.hosts) || rec.hosts.length === 0) {
+              scrubbedLegacyPlaintext = true
+              rec.hosts = [{
+                hostId: `${slug}/remote1`,
+                deviceName: 'remote1',
+                label: '默认设备',
+                deviceKey: '',
+                agentSecretHash: rec.agentSecretHash || '',
+                createdAt: rec.createdAt || Date.now(),
+                updatedAt: rec.updatedAt || rec.createdAt || Date.now(),
+                disabled: false,
+              }]
+            } else {
+              let migrated = false
+              rec.hosts = rec.hosts
+                .filter((h) => h && typeof h.hostId === 'string' && h.hostId)
+                .map((h) => {
+                  const rawId = String(h.hostId).toLowerCase().replace(/\/+$/, '')
+                  const deviceName = DEVICE_NAME_RE.test(String(h.deviceName || ''))
+                    ? String(h.deviceName)
+                    : (rawId.includes('/') ? rawId.split('/')[1] : 'remote1')
+                  const hostId = rawId.includes('/') ? rawId : `${rawId}/${deviceName}`
+                  if (hostId !== rawId || !DEVICE_NAME_RE.test(String(h.deviceName || ''))) migrated = true
+                  return {
+                    hostId,
+                    deviceName,
+                    label: String(h.label || '设备'),
+                    deviceKey: sanitizeDeviceKey(h.deviceKey),
+                    agentSecretHash: String(h.agentSecretHash || ''),
+                    createdAt: Number(h.createdAt || 0) || Date.now(),
+                    updatedAt: Number(h.updatedAt || 0) || Date.now(),
+                    disabled: Boolean(h.disabled),
+                  }
+                })
+              if (migrated) scrubbedLegacyPlaintext = true
+            }
             this.usersByEmail.set(email, rec)
-            this.emailBySlug.set(slug, email)
+            this.emailByAccountSlug.set(slug, email)
+            for (const host of rec.hosts) {
+              this.emailBySlug.set(host.hostId, email)
+            }
           }
         }
       } catch {}
@@ -445,7 +502,8 @@ export class HubAccountStore {
   }
 
   getUserBySlug(slug) {
-    const email = this.emailBySlug.get(String(slug || '').toLowerCase())
+    const key = String(slug || '').toLowerCase()
+    const email = this.emailBySlug.get(key) || this.emailByAccountSlug.get(key)
     return email ? this.usersByEmail.get(email) || null : null
   }
 
@@ -542,6 +600,8 @@ export class HubAccountStore {
     password,
     confirmPassword,
     turnstileToken,
+    deviceKey = '',
+    deviceLabel = '',
     remoteIp = '',
     reqOrigin = '',
   }) {
@@ -577,6 +637,8 @@ export class HubAccountStore {
     const { salt, hash } = hashPassword(password)
     const agentSecret = randomBytes(32).toString('hex')
     const now = Date.now()
+    const cleanDeviceKey = sanitizeDeviceKey(deviceKey)
+    const cleanDeviceLabel = sanitizeDeviceLabel(deviceLabel)
     const user = {
       email,
       slug,
@@ -584,6 +646,17 @@ export class HubAccountStore {
       passwordHash: hash,
       // 仅落盘哈希，服务端不再留存明文 agentSecret
       agentSecretHash: sha256Hex(agentSecret),
+      // 多主机：一个账号可绑定多台宿主机，每台独立 hostId + 独立 agentSecret
+      hosts: [{
+        hostId: `${slug}/remote1`,
+        deviceName: 'remote1',
+        label: cleanDeviceLabel || '默认设备',
+        deviceKey: cleanDeviceKey,
+        agentSecretHash: sha256Hex(agentSecret),
+        createdAt: now,
+        updatedAt: now,
+        disabled: false,
+      }],
       agentSecretRotatedAt: now,
       disabled: false,
       createdAt: now,
@@ -606,9 +679,12 @@ export class HubAccountStore {
         hostId: user.slug,
         agentSecret,
         agentSecretIssued: true,
-        publicUrl: this.buildAssignedUrl(user.slug, reqOrigin),
+        publicUrl: this.buildAssignedUrl(this.#primaryHostId(user), reqOrigin),
+        accountUrl: this.buildAssignedUrl(user.slug, reqOrigin),
         gatewayUrl: this.publicUrl || reqOrigin || '',
         createdAt: user.createdAt,
+        primaryHostId: user.slug,
+        hosts: this.listHosts(user.email, reqOrigin),
       },
     }
   }
@@ -647,9 +723,16 @@ export class HubAccountStore {
     let issuedAgentSecret = null
     if (rotateAgentSecret) {
       issuedAgentSecret = randomBytes(32).toString('hex')
-      user.agentSecretHash = sha256Hex(issuedAgentSecret)
+      const issuedHash = sha256Hex(issuedAgentSecret)
+      user.agentSecretHash = issuedHash
       user.agentSecretRotatedAt = now
       user.updatedAt = now
+      // 同步轮换主设备密钥（其余设备可在设备页单独轮换）
+      const primary = this.#ensureHosts(user).find((h) => h.deviceName === 'remote1') || user.hosts[0]
+      if (primary) {
+        primary.agentSecretHash = issuedHash
+        primary.updatedAt = now
+      }
       this.recordEvent('agent_secret_rotated', { email: user.email, slug: user.slug, ip: remoteIp })
     }
     this.#saveAccounts()
@@ -665,9 +748,12 @@ export class HubAccountStore {
         hostId: user.slug,
         agentSecret: issuedAgentSecret,
         agentSecretIssued: Boolean(issuedAgentSecret),
-        publicUrl: this.buildAssignedUrl(user.slug, reqOrigin),
+        publicUrl: this.buildAssignedUrl(this.#primaryHostId(user), reqOrigin),
+        accountUrl: this.buildAssignedUrl(user.slug, reqOrigin),
         gatewayUrl: this.publicUrl || reqOrigin || '',
         lastLoginAt: user.lastLoginAt,
+        primaryHostId: user.slug,
+        hosts: this.listHosts(user.email, reqOrigin),
       },
     }
   }
@@ -721,8 +807,15 @@ export class HubAccountStore {
     let issuedAgentSecret = null
     if (rotateAgentSecret) {
       issuedAgentSecret = randomBytes(32).toString('hex')
-      user.agentSecretHash = sha256Hex(issuedAgentSecret)
+      const issuedHash = sha256Hex(issuedAgentSecret)
+      user.agentSecretHash = issuedHash
       user.agentSecretRotatedAt = now
+      // 轮换主设备密钥；其余设备保持不变（可在设备页单独轮换）
+      const primary = this.#ensureHosts(user).find((h) => h.deviceName === 'remote1') || user.hosts[0]
+      if (primary) {
+        primary.agentSecretHash = issuedHash
+        primary.updatedAt = now
+      }
       this.recordEvent('agent_secret_rotated', { email: user.email, slug: user.slug, ip: remoteIp })
     }
     this.#saveAccounts()
@@ -738,7 +831,8 @@ export class HubAccountStore {
         hostId: user.slug,
         agentSecret: issuedAgentSecret,
         agentSecretIssued: Boolean(issuedAgentSecret),
-        publicUrl: this.buildAssignedUrl(user.slug, reqOrigin),
+        publicUrl: this.buildAssignedUrl(this.#primaryHostId(user), reqOrigin),
+        accountUrl: this.buildAssignedUrl(user.slug, reqOrigin),
         gatewayUrl: this.publicUrl || reqOrigin || '',
       },
     }
@@ -748,15 +842,316 @@ export class HubAccountStore {
    * 校验 Agent 反向连接凭据：强制要求已注册账号、未禁用且 secret 匹配。
    */
   verifyAgentCredentials(hostId, secret) {
-    const slug = String(hostId || '').toLowerCase()
-    const user = this.getUserBySlug(slug)
-    if (!user) return { ok: false, status: 403, error: 'account_required' }
+    const found = this.findHostByHostId(hostId)
+    if (!found) return { ok: false, status: 403, error: 'account_required' }
+    const { user, host } = found
     if (user.disabled) return { ok: false, status: 403, error: 'account_disabled' }
+    if (host.disabled) return { ok: false, status: 403, error: 'host_disabled' }
     const incomingHash = sha256Hex(secret)
-    if (!safeEqualStr(user.agentSecretHash, incomingHash)) {
+    if (!safeEqualStr(host.agentSecretHash || '', incomingHash)) {
       return { ok: false, status: 403, error: 'agent_secret_mismatch' }
     }
-    return { ok: true, user }
+    return { ok: true, user, host }
+  }
+
+  // ── 多主机（设备）管理 ─────────────────────────────────────────────────────
+
+  #ensureHosts(user) {
+    if (!Array.isArray(user.hosts) || user.hosts.length === 0) {
+      user.hosts = [{
+        hostId: `${user.slug}/remote1`,
+        deviceName: 'remote1',
+        label: '默认设备',
+        agentSecretHash: user.agentSecretHash || '',
+        createdAt: user.createdAt || Date.now(),
+        updatedAt: user.updatedAt || user.createdAt || Date.now(),
+        disabled: false,
+      }]
+    }
+    for (const host of user.hosts) {
+      const rawId = String(host.hostId || '').toLowerCase()
+      if (!host.deviceName || !DEVICE_NAME_RE.test(host.deviceName)) {
+        host.deviceName = rawId.includes('/') ? rawId.split('/')[1] : 'remote1'
+      }
+      if (!rawId.includes('/')) host.hostId = `${rawId}/${host.deviceName}`
+    }
+    this.emailByAccountSlug.set(user.slug, user.email)
+    for (const host of user.hosts) {
+      this.emailBySlug.set(host.hostId.toLowerCase(), user.email)
+    }
+    return user.hosts
+  }
+
+  #primaryHostId(user) {
+    const hosts = this.#ensureHosts(user)
+    const primary = hosts.find((h) => h.deviceName === 'remote1') || hosts[0]
+    return primary ? primary.hostId : user.slug
+  }
+
+  #publicHost(host, reqOrigin = '') {
+    return {
+      hostId: host.hostId,
+      deviceName: host.deviceName || 'remote1',
+      label: host.label || '设备',
+      publicUrl: this.buildAssignedUrl(host.hostId, reqOrigin),
+      createdAt: Number(host.createdAt || 0),
+      updatedAt: Number(host.updatedAt || 0),
+      disabled: Boolean(host.disabled),
+    }
+  }
+
+  listHosts(emailOrSlug, reqOrigin = '') {
+    const user = this.getUserByEmail(emailOrSlug) || this.getUserBySlug(emailOrSlug)
+    if (!user) return []
+    return this.#ensureHosts(user).map((h) => this.#publicHost(h, reqOrigin))
+  }
+
+  findHostByHostId(rawHostId) {
+    const key = String(rawHostId || '').toLowerCase().replace(/\/+$/, '')
+    if (!key) return null
+    const lookup = (candidate) => {
+      const email = this.emailBySlug.get(candidate)
+      if (!email) return null
+      const user = this.usersByEmail.get(email)
+      if (!user) return null
+      const host = this.#ensureHosts(user).find((h) => h.hostId.toLowerCase() === candidate)
+      return host ? { user, host } : null
+    }
+    // 兼容旧版单段地址 /<account>：自动指向该账号的第一台设备 remote1
+    return lookup(key) || lookup(`${key}/remote1`)
+  }
+
+  createHost({ email: rawEmail, label = '', reqOrigin = '' } = {}) {
+    const email = normalizeEmail(rawEmail)
+    const user = this.usersByEmail.get(email)
+    if (!user) return { ok: false, status: 404, error: 'account_not_found', message: '账号不存在' }
+    if (user.disabled) return { ok: false, status: 403, error: 'account_disabled', message: '账号已被禁用' }
+    const hosts = this.#ensureHosts(user)
+    if (hosts.length >= MAX_HOSTS_PER_ACCOUNT) {
+      return { ok: false, status: 409, error: 'too_many_hosts', message: `单个账号最多绑定 ${MAX_HOSTS_PER_ACCOUNT} 台设备` }
+    }
+    // 设备名固定 remote1、remote2…：既符合 /<account>/remoteN 路径规范，也不会与业务路径冲突
+    let deviceName = ''
+    for (let n = 1; n <= 999; n += 1) {
+      const candidate = `remote${n}`
+      const hostId = `${user.slug}/${candidate}`
+      if (!this.emailBySlug.has(hostId)) {
+        deviceName = candidate
+        break
+      }
+    }
+    if (!deviceName) return { ok: false, status: 409, error: 'host_id_exhausted', message: '设备编号已用尽' }
+    const hostId = `${user.slug}/${deviceName}`
+    const agentSecret = randomBytes(32).toString('hex')
+    const now = Date.now()
+    const host = {
+      hostId,
+      deviceName,
+      label: sanitizeDeviceLabel(label) || deviceName,
+      deviceKey: '',
+      agentSecretHash: sha256Hex(agentSecret),
+      createdAt: now,
+      updatedAt: now,
+      disabled: false,
+    }
+    hosts.push(host)
+    user.updatedAt = now
+    this.emailBySlug.set(hostId, email)
+    this.#saveAccounts()
+    this.#ensureTelemetry(hostId)
+    this.recordEvent('host_created', { email, hostId })
+    return { ok: true, status: 201, host: this.#publicHost(host, reqOrigin), agentSecret }
+  }
+
+  /**
+   * 宿主机插件登录自动登记设备：
+   * - 同 deviceKey 已存在 → 复用该设备条目，仅轮换这一台设备的密钥（不影响同账号其他在线设备）
+   * - 若尚未绑定 deviceKey 且仅有一台未认领的离线默认设备 remote1 → 认领 remote1
+   * - 否则自动新增 remote2/remote3… 并签发独立 agentSecret，实现一账号多设备免顶号同时在线
+   */
+  enrollDeviceHost({
+    email: rawEmail,
+    deviceKey = '',
+    deviceLabel = '',
+    isHostOnline = null,
+    reqOrigin = '',
+  } = {}) {
+    const email = normalizeEmail(rawEmail)
+    const user = this.usersByEmail.get(email)
+    if (!user) return { ok: false, status: 404, error: 'account_not_found', message: '账号不存在' }
+    if (user.disabled) return { ok: false, status: 403, error: 'account_disabled', message: '账号已被禁用' }
+
+    const hosts = this.#ensureHosts(user)
+    const cleanKey = sanitizeDeviceKey(deviceKey)
+    const cleanLabel = sanitizeDeviceLabel(deviceLabel)
+    const now = Date.now()
+    const checkOnline = typeof isHostOnline === 'function' ? isHostOnline : () => false
+
+    // 1) 同 deviceKey 已绑定：直接复用该设备，仅轮换本机密钥
+    if (cleanKey) {
+      const matched = hosts.find((h) => h.deviceKey && h.deviceKey === cleanKey)
+      if (matched) {
+        const agentSecret = randomBytes(32).toString('hex')
+        matched.agentSecretHash = sha256Hex(agentSecret)
+        matched.disabled = false
+        matched.updatedAt = now
+        if (cleanLabel && (!matched.label || matched.label === '默认设备' || matched.label === matched.deviceName)) {
+          matched.label = cleanLabel
+        }
+        if (matched.deviceName === 'remote1') {
+          user.agentSecretHash = matched.agentSecretHash
+          user.agentSecretRotatedAt = now
+        }
+        user.updatedAt = now
+        this.#saveAccounts()
+        this.recordEvent('host_rebound', { email, hostId: matched.hostId, label: matched.label })
+        return {
+          ok: true,
+          status: 200,
+          created: false,
+          rotated: true,
+          hostId: matched.hostId,
+          host: this.#publicHost(matched, reqOrigin),
+          agentSecret,
+        }
+      }
+    }
+
+    // 2) 兼容老账号首次升级：仅有 1 台未认领 deviceKey 且当前离线的 remote1 → 认领它
+    if (hosts.length === 1 && !hosts[0].deviceKey && !checkOnline(hosts[0].hostId)) {
+      const target = hosts[0]
+      const agentSecret = randomBytes(32).toString('hex')
+      target.deviceKey = cleanKey
+      target.agentSecretHash = sha256Hex(agentSecret)
+      target.disabled = false
+      target.updatedAt = now
+      if (cleanLabel && (!target.label || target.label === '默认设备' || target.label === target.deviceName)) {
+        target.label = cleanLabel
+      }
+      if (target.deviceName === 'remote1') {
+        user.agentSecretHash = target.agentSecretHash
+        user.agentSecretRotatedAt = now
+      }
+      user.updatedAt = now
+      this.#saveAccounts()
+      this.recordEvent('host_claimed', { email, hostId: target.hostId, label: target.label })
+      return {
+        ok: true,
+        status: 200,
+        created: false,
+        rotated: true,
+        hostId: target.hostId,
+        host: this.#publicHost(target, reqOrigin),
+        agentSecret,
+      }
+    }
+
+    // 3) 已有其他在线或已认领设备：自动分配全新设备位 remote2/remote3…
+    if (hosts.length >= MAX_HOSTS_PER_ACCOUNT) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'too_many_hosts',
+        message: `单个账号最多绑定 ${MAX_HOSTS_PER_ACCOUNT} 台设备，请先在「我的设备」页移除闲置设备`,
+      }
+    }
+    let deviceName = ''
+    for (let n = 1; n <= 999; n += 1) {
+      const candidate = `remote${n}`
+      const hostId = `${user.slug}/${candidate}`
+      if (!this.emailBySlug.has(hostId)) {
+        deviceName = candidate
+        break
+      }
+    }
+    if (!deviceName) return { ok: false, status: 409, error: 'host_id_exhausted', message: '设备编号已用尽' }
+    const hostId = `${user.slug}/${deviceName}`
+    const agentSecret = randomBytes(32).toString('hex')
+    const createdHost = {
+      hostId,
+      deviceName,
+      label: cleanLabel || deviceName,
+      deviceKey: cleanKey,
+      agentSecretHash: sha256Hex(agentSecret),
+      createdAt: now,
+      updatedAt: now,
+      disabled: false,
+    }
+    hosts.push(createdHost)
+    user.updatedAt = now
+    this.emailBySlug.set(hostId, email)
+    this.#saveAccounts()
+    this.#ensureTelemetry(hostId)
+    this.recordEvent('host_enrolled', { email, hostId, label: createdHost.label })
+    return {
+      ok: true,
+      status: 201,
+      created: true,
+      rotated: false,
+      hostId,
+      host: this.#publicHost(createdHost, reqOrigin),
+      agentSecret,
+    }
+  }
+
+  renameHost({ email: rawEmail, hostId: rawHostId, label = '' } = {}) {
+    const email = normalizeEmail(rawEmail)
+    const user = this.usersByEmail.get(email)
+    if (!user) return { ok: false, status: 404, error: 'account_not_found', message: '账号不存在' }
+    const key = String(rawHostId || '').toLowerCase()
+    const host = this.#ensureHosts(user).find((h) => h.hostId.toLowerCase() === key)
+    if (!host) return { ok: false, status: 404, error: 'host_not_found', message: '设备不存在' }
+    const cleanLabel = sanitizeDeviceLabel(label)
+    if (!cleanLabel) return { ok: false, status: 400, error: 'label_required', message: '设备名称不能为空' }
+    host.label = cleanLabel
+    host.updatedAt = Date.now()
+    user.updatedAt = host.updatedAt
+    this.#saveAccounts()
+    this.recordEvent('host_renamed', { email, hostId: host.hostId, label: cleanLabel })
+    return { ok: true, status: 200, host: this.#publicHost(host) }
+  }
+
+  revokeHost({ email: rawEmail, hostId: rawHostId } = {}) {
+    const email = normalizeEmail(rawEmail)
+    const user = this.usersByEmail.get(email)
+    if (!user) return { ok: false, status: 404, error: 'account_not_found', message: '账号不存在' }
+    const hosts = this.#ensureHosts(user)
+    const key = String(rawHostId || '').toLowerCase()
+    const idx = hosts.findIndex((h) => h.hostId.toLowerCase() === key)
+    if (idx < 0) return { ok: false, status: 404, error: 'host_not_found', message: '设备不存在' }
+    if (hosts.length <= 1) {
+      return { ok: false, status: 409, error: 'last_host', message: '至少保留一台设备；如需换机请轮换密钥' }
+    }
+    if (hosts[idx].deviceName === 'remote1' || hosts[idx].hostId === `${user.slug}/remote1`) {
+      return { ok: false, status: 409, error: 'primary_host', message: '主设备 remote1 不能移除；如需换机请轮换密钥' }
+    }
+    hosts.splice(idx, 1)
+    if (this.emailBySlug.get(key) === email) this.emailBySlug.delete(key)
+    user.updatedAt = Date.now()
+    this.#saveAccounts()
+    this.recordEvent('host_revoked', { email, hostId: key })
+    return { ok: true, status: 200, hostId: key }
+  }
+
+  rotateHostSecret({ email: rawEmail, hostId: rawHostId } = {}) {
+    const email = normalizeEmail(rawEmail)
+    const user = this.usersByEmail.get(email)
+    if (!user) return { ok: false, status: 404, error: 'account_not_found', message: '账号不存在' }
+    const key = String(rawHostId || '').toLowerCase()
+    const host = this.#ensureHosts(user).find((h) => h.hostId.toLowerCase() === key)
+    if (!host) return { ok: false, status: 404, error: 'host_not_found', message: '设备不存在' }
+    const agentSecret = randomBytes(32).toString('hex')
+    const now = Date.now()
+    host.agentSecretHash = sha256Hex(agentSecret)
+    host.updatedAt = now
+    if (host.deviceName === 'remote1') {
+      user.agentSecretHash = host.agentSecretHash
+      user.agentSecretRotatedAt = now
+    }
+    user.updatedAt = now
+    this.#saveAccounts()
+    this.recordEvent('host_secret_rotated', { email, hostId: key })
+    return { ok: true, status: 200, hostId: key, agentSecret }
   }
 
   // ── 流量、设备、IP、在线时长遥测 ─────────────────────────────────────────────
@@ -934,6 +1329,38 @@ export class HubAccountStore {
     return safeEqualStr(sig || '', expected)
   }
 
+  /**
+   * 用户会话令牌（设备页 / 多主机管理用）：`exp.<email_b64url>.<HMAC>`，HttpOnly Cookie 承载。
+   * 只含邮箱与过期时间，不含口令、不含任何设备密钥。
+   */
+  issueUserCookieToken(email) {
+    const clean = normalizeEmail(email)
+    const exp = Date.now() + USER_COOKIE_TTL_MS
+    const payload = `user:${exp}:${clean}`
+    const sig = createHmac('sha256', this.sessionSecret).update(payload).digest('hex')
+    return `${exp}.${Buffer.from(clean, 'utf8').toString('base64url')}.${sig}`
+  }
+
+  verifyUserCookieToken(token) {
+    if (typeof token !== 'string') return ''
+    const parts = token.split('.')
+    if (parts.length !== 3) return ''
+    const [expStr, emailB64, sig] = parts
+    const exp = Number(expStr)
+    if (!Number.isFinite(exp) || exp < Date.now()) return ''
+    let email = ''
+    try {
+      email = normalizeEmail(Buffer.from(emailB64, 'base64url').toString('utf8'))
+    } catch {
+      return ''
+    }
+    const expected = createHmac('sha256', this.sessionSecret).update(`user:${expStr}:${email}`).digest('hex')
+    if (!safeEqualStr(sig || '', expected)) return ''
+    const user = this.usersByEmail.get(email)
+    if (!user || user.disabled) return ''
+    return email
+  }
+
   setUserDisabled(slugOrEmail, disabled) {
     const clean = String(slugOrEmail || '').trim().toLowerCase()
     const user = this.usersByEmail.get(clean) || this.getUserBySlug(clean)
@@ -961,25 +1388,81 @@ export class HubAccountStore {
     const seenSlugs = new Set()
 
     for (const user of this.usersByEmail.values()) {
+      const hosts = this.#ensureHosts(user)
+      for (const h of hosts) seenSlugs.add(h.hostId)
       seenSlugs.add(user.slug)
-      const room = roomsMap?.get?.(user.slug) || null
-      const tel = this.#ensureTelemetry(user.slug)
-      const liveInfo = room?.getStatsSnapshot?.(now) || {
-        online: false,
-        agentConns: 0,
-        hostDeviceCount: 0,
-        clientDeviceCount: 0,
-        activeHostIps: [],
-        activeClientIps: [],
-        liveOnlineMs: 0,
-        onlineSince: 0,
+      let userOnline = false
+      let userOnlineSince = 0
+      let userAgentConns = 0
+      let userHostDevices = 0
+      let userClientDevices = 0
+      let userBytesUp = 0
+      let userBytesDown = 0
+      let userRequests = 0
+      let userLiveOnlineMs = 0
+      let userLastActiveAt = 0
+      const activeHostIps = new Set()
+      const activeClientIps = new Set()
+      const recentHostIps = []
+      const recentClientIps = []
+      const sessions = []
+      const hostRows = []
+
+      for (const h of hosts) {
+        const room = roomsMap?.get?.(h.hostId) || null
+        const tel = this.#ensureTelemetry(h.hostId)
+        const liveInfo = room?.getStatsSnapshot?.(now) || {
+          online: false,
+          agentConns: 0,
+          hostDeviceCount: 0,
+          clientDeviceCount: 0,
+          activeHostIps: [],
+          activeClientIps: [],
+          liveOnlineMs: 0,
+          onlineSince: 0,
+        }
+        if (liveInfo.online) {
+          onlineHosts += 1
+          userOnline = true
+          if (!userOnlineSince || (liveInfo.onlineSince && liveInfo.onlineSince < userOnlineSince)) {
+            userOnlineSince = liveInfo.onlineSince || now
+          }
+        }
+        userAgentConns += liveInfo.agentConns
+        userHostDevices += liveInfo.hostDeviceCount
+        userClientDevices += liveInfo.clientDeviceCount
+        userBytesUp += tel.bytesUp
+        userBytesDown += tel.bytesDown
+        userRequests += tel.requests
+        userLiveOnlineMs += liveInfo.liveOnlineMs
+        userLastActiveAt = Math.max(userLastActiveAt, liveInfo.online ? now : (tel.lastActiveAt || 0))
+        for (const ip of liveInfo.activeHostIps) activeHostIps.add(ip)
+        for (const ip of liveInfo.activeClientIps) activeClientIps.add(ip)
+        for (const ip of tel.recentHostIps) recentHostIps.push(ip)
+        for (const ip of tel.recentClientIps) recentClientIps.push(ip)
+        for (const sess of tel.sessions) sessions.push(sess)
+        hostRows.push({
+          hostId: h.hostId,
+          label: h.label || '设备',
+          online: liveInfo.online,
+          agentConns: liveInfo.agentConns,
+          assignedUrl: this.buildAssignedUrl(h.hostId, reqOrigin),
+          lastHostIp: liveInfo.activeHostIps[0] || tel.lastHostIp || '',
+          bytesUp: tel.bytesUp,
+          bytesDown: tel.bytesDown,
+          bytesTotal: tel.bytesUp + tel.bytesDown,
+          requests: tel.requests,
+          liveOnlineMs: liveInfo.liveOnlineMs,
+          onlineMsTotal: tel.onlineMsTotal + liveInfo.liveOnlineMs,
+          createdAt: h.createdAt || 0,
+        })
       }
-      if (liveInfo.online) onlineHosts += 1
-      activeHostDevicesTotal += liveInfo.hostDeviceCount
-      activeClientDevicesTotal += liveInfo.clientDeviceCount
-      totalBytesUp += tel.bytesUp
-      totalBytesDown += tel.bytesDown
-      totalRequests += tel.requests
+
+      activeHostDevicesTotal += userHostDevices
+      activeClientDevicesTotal += userClientDevices
+      totalBytesUp += userBytesUp
+      totalBytesDown += userBytesDown
+      totalRequests += userRequests
 
       users.push({
         email: user.email,
@@ -989,26 +1472,28 @@ export class HubAccountStore {
         createdAt: user.createdAt,
         lastLoginAt: user.lastLoginAt || 0,
         lastLoginIp: user.lastLoginIp || '',
-        online: liveInfo.online,
-        onlineSince: liveInfo.onlineSince,
-        agentConns: liveInfo.agentConns,
-        hostDeviceCount: liveInfo.hostDeviceCount,
-        clientDeviceCount: liveInfo.clientDeviceCount,
-        activeDevicesTotal: liveInfo.hostDeviceCount + liveInfo.clientDeviceCount,
-        activeHostIps: liveInfo.activeHostIps,
-        activeClientIps: liveInfo.activeClientIps,
-        lastHostIp: liveInfo.activeHostIps[0] || tel.lastHostIp || '',
-        recentHostIps: tel.recentHostIps,
-        recentClientIps: tel.recentClientIps,
-        bytesUp: tel.bytesUp,
-        bytesDown: tel.bytesDown,
-        bytesTotal: tel.bytesUp + tel.bytesDown,
-        requests: tel.requests,
-        wsSessionsTotal: tel.wsSessionsTotal,
-        onlineMsTotal: tel.onlineMsTotal + liveInfo.liveOnlineMs,
-        liveOnlineMs: liveInfo.liveOnlineMs,
-        lastActiveAt: liveInfo.online ? now : (tel.lastActiveAt || user.lastLoginAt || 0),
-        sessions: tel.sessions.slice().reverse(),
+        hostCount: hosts.length,
+        hosts: hostRows,
+        online: userOnline,
+        onlineSince: userOnlineSince,
+        agentConns: userAgentConns,
+        hostDeviceCount: userHostDevices,
+        clientDeviceCount: userClientDevices,
+        activeDevicesTotal: userHostDevices + userClientDevices,
+        activeHostIps: [...activeHostIps],
+        activeClientIps: [...activeClientIps],
+        lastHostIp: [...activeHostIps][0] || recentHostIps[0] || '',
+        recentHostIps: [...new Set(recentHostIps)].slice(0, MAX_RECENT_IPS),
+        recentClientIps: [...new Set(recentClientIps)].slice(0, MAX_RECENT_IPS),
+        bytesUp: userBytesUp,
+        bytesDown: userBytesDown,
+        bytesTotal: userBytesUp + userBytesDown,
+        requests: userRequests,
+        wsSessionsTotal: sessions.length,
+        onlineMsTotal: sessions.reduce((acc, x) => acc + Number(x?.onlineMs || 0), 0) + userLiveOnlineMs,
+        liveOnlineMs: userLiveOnlineMs,
+        lastActiveAt: userOnline ? now : (userLastActiveAt || user.lastLoginAt || 0),
+        sessions: sessions.slice().reverse(),
       })
     }
 

@@ -25,7 +25,8 @@ const RESERVED_SEGMENTS = new Set([
   'robots',
 ])
 
-const HOST_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/
+const HOST_ID_RE = /^[a-zA-Z0-9_-]{2,64}(?:\/remote[0-9]{1,3})?$/
+const DEVICE_SEGMENT_RE = /^remote[0-9]{1,3}$/
 const HOST_COOKIE_NAME = 'dsh-auth-gw-host'
 const LEGACY_HOST_COOKIE_NAME = 'dsh_gw_host'
 const REQ_CHUNK_BYTES = 64 * 1024
@@ -114,7 +115,8 @@ function parseCookies(header) {
 function isValidHostId(raw) {
   if (typeof raw !== 'string') return false
   if (!HOST_ID_RE.test(raw)) return false
-  if (RESERVED_SEGMENTS.has(raw.toLowerCase())) return false
+  const parts = raw.toLowerCase().split('/')
+  if (parts.some((part) => RESERVED_SEGMENTS.has(part))) return false
   return true
 }
 
@@ -134,7 +136,12 @@ export function resolveInboundHost(request, url) {
 
   const segs = url.pathname.split('/')
   const firstSeg = segs[1] || ''
+  const secondSeg = segs[2] || ''
   if (isValidHostId(firstSeg)) {
+    // 多设备路径：/<account>/remoteN
+    if (DEVICE_SEGMENT_RE.test(secondSeg)) {
+      return { hostId: `${firstSeg}/${secondSeg}`, stripHostPrefix: true, setHostCookie: true }
+    }
     return { hostId: firstSeg, stripHostPrefix: true, setHostCookie: true }
   }
 
@@ -194,6 +201,8 @@ function isRealtimeControlPath(pathname) {
     pathname === '/__dsh/health'
     || pathname === '/__dsh/handshake'
     || pathname === '/__dsh/bind'
+    || pathname === '/__dsh/pair'
+    || pathname === '/__dsh/challenge'
     || pathname === '/__dsh/v3/pair'
     || pathname === '/__dsh/v3/challenge'
     || pathname === '/__dsh/v3/bind'
@@ -208,6 +217,12 @@ function normalizeAgentLane(raw) {
 
 const STRICT_EDGE_HTTP_WHITELIST = new Map([
   ['/__dsh/health', new Set(['GET', 'HEAD', 'OPTIONS'])],
+  // v2 端到端握手入口：只交换临时公钥，不含任何明文凭据，严格模式下必须放行
+  ['/__dsh/handshake', new Set(['GET', 'HEAD', 'POST', 'OPTIONS'])],
+  // v2 设备绑定 / 配对 / 挑战：与 v3 等价，只走端到端密文，不含明文口令
+  ['/__dsh/pair', new Set(['POST', 'OPTIONS'])],
+  ['/__dsh/challenge', new Set(['POST', 'OPTIONS'])],
+  ['/__dsh/bind', new Set(['POST', 'OPTIONS'])],
   ['/__dsh/v3/pair', new Set(['POST', 'OPTIONS'])],
   ['/__dsh/v3/challenge', new Set(['POST', 'OPTIONS'])],
   ['/__dsh/v3/bind', new Set(['POST', 'OPTIONS'])],
@@ -229,17 +244,21 @@ function isStrictBlockedHttpPath(pathname, url, request = null, { blindRelayOnly
   if (raw.includes('\0') || /(^|\/)\.\.(\/|$)/.test(raw)) return true
   if (hasForbiddenSecretQuery(url)) return true
   const method = String(request?.method || 'GET').toUpperCase()
-  const allowedMethods = STRICT_EDGE_HTTP_WHITELIST.get(raw)
-  if (allowedMethods) {
-    return !allowedMethods.has(method)
+
+  // 纯盲中转：只放行 E2EE 端点，不透传任何明文前端
+  if (blindRelayOnly) {
+    const allowedMethods = STRICT_EDGE_HTTP_WHITELIST.get(raw)
+    if (allowedMethods) return !allowedMethods.has(method)
+    return true
   }
-  if (!blindRelayOnly && raw === '/__dsh/connect') {
-    const accept = String(request?.headers?.get?.('accept') || '').toLowerCase()
-    if (method === 'GET' && url.search === '' && accept.includes('text/html')) {
-      return false
-    }
-  }
-  return true
+
+  // 严格零知识：只挡明文业务接口与带口令的 connect，HTML/静态资源放行给宿主机零知识页
+  if (raw === '/__dsh/connect' || raw.startsWith('/__dsh/connect/')) return true
+  if (raw === '/api' || raw.startsWith('/api/')) return true
+  if (raw === '/botmode/api' || raw.startsWith('/botmode/api/')) return true
+  if (raw === '/gw' || raw.startsWith('/gw/')) return true
+  if (raw.startsWith('/__dsh/e2e') && method !== 'POST' && method !== 'OPTIONS') return true
+  return false
 }
 
 function buildResponseHeaders(rawHeaders, { hostId, setHostCookie, isHttps, forceNoStore = false }) {
@@ -313,7 +332,7 @@ export class DshHub {
     if (url.pathname.startsWith('/agent/')) {
       let hostId = ''
       try { hostId = decodeURIComponent(url.pathname.slice('/agent/'.length)) } catch {}
-      hostId = hostId.slice(0, 64)
+      hostId = hostId.replace(/\/+$/, '').slice(0, 96)
       if (!isValidHostId(hostId)) return json({ error: 'bad_host_id' }, 400)
       if ((request.headers.get('upgrade') || '').toLowerCase() !== 'websocket') {
         return json({ error: 'expected_websocket' }, 426)
@@ -774,7 +793,7 @@ export default {
     if (url.pathname.startsWith('/agent/')) {
       let hostId = ''
       try { hostId = decodeURIComponent(url.pathname.slice('/agent/'.length)) } catch {}
-      hostId = hostId.slice(0, 64)
+      hostId = hostId.replace(/\/+$/, '').slice(0, 96)
       if (!isValidHostId(hostId)) return json({ error: 'bad_host_id' }, 400)
       const stub = env.HUB.get(env.HUB.idFromName(hostId), { locationHint })
       return stub.fetch(request)
