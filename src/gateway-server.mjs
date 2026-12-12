@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url'
 import { acceptKey, WebSocketConnection } from './ws.mjs'
 import { HubAccountStore, RESERVED_SLUGS } from './hub-accounts.mjs'
 import { sendVerificationEmail } from './hub-smtp.mjs'
+import { renderAdminPage } from './hub-pages.mjs'
 
 const RESERVED_SEGMENTS = RESERVED_SLUGS
 
@@ -331,6 +332,18 @@ function sendJson(res, status, obj, extraHeaders = {}) {
   const body = Buffer.from(JSON.stringify(obj), 'utf8')
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
+    'content-length': body.length,
+    'cache-control': 'no-store',
+    ...extraHeaders,
+  })
+  res.end(body)
+}
+
+function sendHtml(res, status, html, extraHeaders = {}) {
+  if (res.headersSent || res.writableEnded) return
+  const body = Buffer.from(String(html || ''), 'utf8')
+  res.writeHead(status, {
+    'content-type': 'text/html; charset=utf-8',
     'content-length': body.length,
     'cache-control': 'no-store',
     ...extraHeaders,
@@ -1610,18 +1623,19 @@ export function createGatewayServer({
       'x-robots-tag': 'noindex, nofollow',
     }
 
-    // 前置 IP 封禁拦截：已被封禁的 IP 禁止访问所有管理接口（管理面板 HTML 已移除）
+    // 前置 IP 封禁拦截：已被封禁的 IP 禁止访问管理面板与所有管理接口
     const bannedRec = accountStore.isAdminIpBanned(remoteIp)
     if (bannedRec) {
-      sendJson(res, 403, {
-        ok: false,
-        error: 'ip_banned',
-        banned: true,
-        ip: bannedRec.ip,
-        failures: bannedRec.failures,
-        bannedAt: bannedRec.bannedAt,
-        message: '当前 IP 因多次管理员密码尝试错误已被封禁',
-      }, secHeaders)
+      if (pathname.startsWith('/api/')) {
+        sendJson(res, 403, { ok: false, error: 'ip_banned', banned: true, ip: bannedRec.ip, failures: bannedRec.failures, bannedAt: bannedRec.bannedAt, message: '当前 IP 因多次管理员密码尝试错误已被封禁' }, secHeaders)
+      } else {
+        sendHtml(res, 403, '<!doctype html><meta charset="utf-8"><title>403 Forbidden</title><body style="font-family:system-ui;background:#0b101b;color:#f1f5f9;display:grid;place-items:center;min-height:100vh;margin:0"><div style="max-width:440px;padding:28px;border:1px solid #7f1d1d;border-radius:16px;background:#131b2b"><h2 style="color:#f87171">访问已被拒绝 (IP 已封禁)</h2><p style="color:#94a3b8">当前 IP 因管理员密码连续错误达到上限已被封禁。</p></div></body>', secHeaders)
+      }
+      return true
+    }
+
+    if (method === 'GET' && (pathname === '/' || pathname === '/admin' || pathname === '/admin/')) {
+      sendHtml(res, 200, renderAdminPage({ publicUrl: effectivePublicUrl, authenticated: isAdminAuthed(req) }), secHeaders)
       return true
     }
 

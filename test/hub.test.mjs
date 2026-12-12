@@ -184,7 +184,7 @@ test('dsh-remote 独立中转服务：账号注册/找回、密码策略(至少9
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ password: 'UnitTestAdminPassword99' }),
     })).status, 404)
-    assert.equal((await fetch(`${adminBase}/`, { headers: { accept: 'text/html' } })).status, 404)
+    assert.equal((await fetch(`${adminBase}/`, { headers: { accept: 'text/html' } })).status, 200)
 
     // 4b) 管理面板防暴力破解：单个 IP 连续错误 5 次即封禁该 IP（且持久化）
     for (let attempt = 1; attempt <= 4; attempt += 1) {
@@ -249,7 +249,7 @@ test('dsh-remote 独立中转服务：账号注册/找回、密码策略(至少9
     })
     assert.equal(unbanRes.status, 200)
     assert.equal((await unbanRes.json()).removed, true)
-    assert.equal((await fetch(`${adminBase}/`, { headers: { 'x-real-ip': '198.51.100.77', accept: 'text/html' } })).status, 404)
+    assert.equal((await fetch(`${adminBase}/`, { headers: { 'x-real-ip': '198.51.100.77', accept: 'text/html' } })).status, 200)
 
     // 5) 严格零知识模式：Agent 上报 e2eStrict=true 后，自建枢纽边缘直接 403 拦截明文通道（不转发给 relay）
     agent.stop()
