@@ -3,18 +3,23 @@
 ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933?logo=node.js&logoColor=white)
 ![零依赖](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![E2EE](https://img.shields.io/badge/E2EE-AES--256--GCM-blueviolet)
+![浏览器访问](https://img.shields.io/badge/browser%20access-DISABLED-red)
+![盲中转](https://img.shields.io/badge/blind%20relay-ENABLED-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
 **一句话**：public-bot / dsh-bot 等 bot 客户端通过 App 凭据登录本网关，即可连上内网那台机器上的 DSH；网关只做盲转发，即使被完全攻破、数据库被拖走，也拿不到任何可直接登录 DSH 的凭据。
 
 纯 Node.js（>= 20）内置模块实现，零外部 npm 依赖，与 DSH 插件远程模块（通道 2）及 **E2EE v3 端到端加密协议**（`dsh-e2ee-v3-mutual`）100% 兼容。生产默认开启**纯盲中转**：网关连一个字节的明文前端都不透传，只搬运密文帧。加密覆盖范围、服务器可见/不可见边界、谁能访问谁的 DSH，见 [§16 加密程度与信任边界](#16-加密程度与信任边界)。
 
-> **只服务 bot，不提供浏览器访问**：登录页 `/auth`、设备页 `/devices`、管理面板 HTML、落地页、GitHub OAuth 网页回调、Turnstile 网页人机验证全部移除。账号接口只保留带 `X-QuayBot-App-Key` 的 `/api/auth/app-*` 凭据通道；`/botmode/api/*`、`/api/remote.mux`、`/__dsh/*` 等业务接口由网关盲转发给宿主机 Agent，网关自身不解析、不解密。
+> ## 🚫 浏览器访问已彻底关闭
+>
+> 本网关**不再支持任何浏览器直接访问**。`/`、`/auth`、`/login`、`/register`、`/devices`、`/admin` 及全部网页登录接口均返回 `404 JSON`，不含任何 HTML。只有持 `X-QuayBot-App-Key` 的 bot 客户端（public-bot / dsh-bot）能使用账号接口；`/botmode/api/*`、`/api/remote.mux`、`/__dsh/*` 等业务接口由网关盲转发给宿主机 Agent，网关自身不解析、不解密。生产强制纯盲中转，明文前端与明文业务接口在边缘一律 `403`。实测记录见 [§2.4](#24-浏览器访问状态实测)。
 
 ## 目录
 
 - [1. 它解决什么问题](#1-它解决什么问题)
 - [2. bot 接入流程](#2-bot-接入流程)
+  - [2.4 浏览器访问状态（实测）](#24-浏览器访问状态实测)
 - [3. 隐私保护：七条设计承诺](#3-隐私保护七条设计承诺)
 - [4. 数据声明：服务器端可读与不可读](#4-数据声明服务器端可读与不可读)
 - [5. 加密技术](#5-加密技术)
@@ -108,6 +113,32 @@ node src/gateway-agent.mjs "$HOME/.dsh" 44691
 - 业务请求走 `ALL /<账号>/remoteN/*`，网关剥掉 host 前缀后盲转发给对应 Agent。
 - `/botmode/api/*`、`/api/remote.mux`、`/__dsh/*` 等 bot 接口**全部由宿主机插件/Agent 实现**，网关只透传密文帧。
 - 账号被禁用 `403 account_disabled`，设备离线 `502 agent_disconnected`，不排队不缓存。
+
+### 2.4 浏览器访问状态（实测）
+
+网关已彻底移除浏览器访问能力。以下为 quaybot.cc.cd 线上实测结果（2026-12-12）：
+
+| 请求 | 结果 | 说明 |
+| --- | --- | --- |
+| `GET /` | `404 {"error":"missing_host"}` | 落地页已删，不再返回 HTML |
+| `GET /auth`、`/auth?embed=1` | `404` | 登录 / 注册 / 找回页面已删 |
+| `GET /login`、`/register`、`/reset` | `404` | 页面路由已删 |
+| `GET /devices`、`/account` | `404` | 设备页已删 |
+| `GET /admin`、主端口 `/api/admin/*` | `404` | 管理面板 HTML 已删，管理接口只在独立端口 |
+| `GET /auth/github/callback`、`/api/auth/github/start` | `404` | GitHub OAuth 网页流程已删 |
+| `POST /api/auth/send-code`、`/register`、`/login`、`/reset-password`、`/rotate-secret` | `404` | 浏览器版账号接口已删，仅保留 app-* 通道 |
+
+仍可用的非浏览器接口：
+
+| 请求 | 结果 | 说明 |
+| --- | --- | --- |
+| `GET /ping`、`/healthz` | `200 ok` | 健康检查 |
+| `GET /api/auth/app-check`（带正确 key） | `200 {"ok":true,"enabled":true}` | bot 通道探测 |
+| `POST /api/auth/app-*`（带正确 key） | 正常 | bot 账号接口 |
+| `GET /<slug>/remoteN/__dsh/health` | `200` | E2EE 探活（纯盲中转放行） |
+| `/<slug>/remoteN/api/*`、`/botmode/api/*`、`*.html` | `403` | 纯盲中转边缘拒绝明文 |
+
+> 结论：**浏览器打不开任何页面**；访问站点只会得到 JSON 404。要远程访问 DSH，必须使用 public-bot / dsh-bot 客户端，走 App 凭据 + E2EE 密文通道。
 
 ---
 
