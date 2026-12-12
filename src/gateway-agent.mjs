@@ -28,6 +28,7 @@ const INITIAL_BACKOFF_MS = 200
 const MAX_BACKOFF_MS = 8_000
 const MAX_WS_QUEUE = 512
 const MAX_REQ_BODY_BYTES = 64 * 1024 * 1024
+const DEFAULT_SECRET_ROTATE_INTERVAL_MS = 6 * 60 * 60 * 1000 // 默认每 6 小时自动平滑轮换通道密钥（密钥自托管）
 
 const BIN_MAGIC = 0x44 // 'D'
 const BIN_TYPE = {
@@ -146,6 +147,23 @@ function stripGatewayRoutingCookie(cookieHeader) {
     .join('; ')
 }
 
+/** 严格零知识模式下仅提取非敏感的 E2EE 会话路由 ID（dshr_sid / dsh_e2e_sid），彻底剥离所有明文认证 Cookie。 */
+function extractE2eSidCookieOnly(cookieHeader) {
+  if (!cookieHeader || typeof cookieHeader !== 'string') return ''
+  const kept = []
+  for (const seg of cookieHeader.split(';')) {
+    const trimmed = seg.trim()
+    const eq = trimmed.indexOf('=')
+    if (eq <= 0) continue
+    const name = trimmed.slice(0, eq).trim()
+    const val = trimmed.slice(eq + 1).trim()
+    if ((name === 'dshr_sid' || name === 'dsh_e2e_sid') && /^[A-Za-z0-9_-]{12,128}$/.test(val)) {
+      kept.push(`${name}=${val}`)
+    }
+  }
+  return kept.join('; ')
+}
+
 function toWssAgentUrl(gatewayUrl, hostId) {
   const parsed = new URL(gatewayUrl)
   const proto = parsed.protocol === 'http:' || parsed.protocol === 'ws:' ? 'ws:' : 'wss:'
@@ -209,6 +227,8 @@ export function createGatewayAgent({
   lanes = ['rt', 'bulk'],
   configPath = null,
   statusPath = null,
+  secretRotateIntervalMs = DEFAULT_SECRET_ROTATE_INTERVAL_MS,
+  onSecretRotated = null,
   logger = console,
 } = {}) {
   if (!gatewayUrl || !hostId || !secret) {
@@ -226,8 +246,13 @@ export function createGatewayAgent({
   let reconnects = 0
   let connectedAt = null
   let lastError = null
+  let currentSecret = String(secret)
+  let lastSecretRotateAt = Date.now()
+  let secretRotateInFlight = false
+  let secretRotateWaiters = []
   let currentE2eStrict = Boolean(e2eStrict)
   const strictLocked = Boolean(lockE2eStrict && currentE2eStrict)
+  const cleanRotateIntervalMs = Math.max(0, Number(secretRotateIntervalMs) || 0)
 
   // 每条泳道独立的连接状态与双优先级发送队列，避免跨境单 TCP 丢包时大块传输拖垮实时 WS
   const laneMap = new Map() // laneName -> laneObj
@@ -436,8 +461,10 @@ export function createGatewayAgent({
     if (!headers['x-forwarded-proto']) headers['x-forwarded-proto'] = 'https'
 
     if (currentE2eStrict) {
-      // 严格零知识模式下彻底剥离明文 Cookie 与 Authorization，防止经不可信中转注入或窃听会话凭据
-      delete headers.cookie
+      // 严格零知识模式下彻底剥离所有明文认证 Cookie 与 Authorization，仅保留无密钥含义的 dsh_e2e_sid 路由标识
+      const e2eCookie = extractE2eSidCookieOnly(headers.cookie)
+      if (e2eCookie) headers.cookie = e2eCookie
+      else delete headers.cookie
       delete headers.authorization
     } else if (headers.cookie) {
       const cleaned = stripGatewayRoutingCookie(headers.cookie)
@@ -631,7 +658,11 @@ export function createGatewayAgent({
 
     const hs = msg.headers || {}
     const wsHeaders = {}
-    if (!currentE2eStrict) {
+    if (currentE2eStrict) {
+      // 浏览器原生 WebSocket 无法附带自定义 X-DSH-E2E-Sid 头，严格模式下仅保留 dsh_e2e_sid 路由标识（不含任何明文认证凭据）
+      const e2eCookie = extractE2eSidCookieOnly(hs.cookie)
+      if (e2eCookie) wsHeaders.Cookie = e2eCookie
+    } else {
       const cleanedCookie = stripGatewayRoutingCookie(hs.cookie)
       if (cleanedCookie) wsHeaders.Cookie = cleanedCookie
     }
@@ -833,7 +864,66 @@ export function createGatewayAgent({
       if (bridge.ws) {
         try { bridge.ws.close(msg.code || 1000, msg.reason || '') } catch {}
       }
+      return
     }
+
+    if (msg.type === 'channel-secret-rotated' && typeof msg.secret === 'string' && msg.secret.length >= 32) {
+      currentSecret = msg.secret
+      lastSecretRotateAt = Date.now()
+      secretRotateInFlight = false
+      const payload = {
+        ok: true,
+        hostId: msg.hostId || hostId,
+        secret: currentSecret,
+        rotatedAt: Number(msg.rotatedAt) || lastSecretRotateAt,
+      }
+      Promise.resolve()
+        .then(() => onSecretRotated?.(payload))
+        .catch((err) => {
+          logger.warn?.(`[agent:${lane.name}] persist rotated secret failed: ${String(err?.message || err)}`)
+        })
+        .finally(() => {
+          const waiters = secretRotateWaiters
+          secretRotateWaiters = []
+          for (const resolve of waiters) resolve(payload)
+        })
+      logger.log?.(`[agent:${lane.name}] channel secret auto-rotated (self-hosted)`)
+      return
+    }
+
+    if (msg.type === 'channel-secret-rotate-failed') {
+      secretRotateInFlight = false
+      const waiters = secretRotateWaiters
+      secretRotateWaiters = []
+      for (const resolve of waiters) resolve({ ok: false, error: msg.error || 'rotate_failed' })
+      return
+    }
+  }
+
+  const requestSecretRotation = () => {
+    const targetLane = laneMap.get('rt') || [...laneMap.values()].find((l) => l.ws && !l.ws.closed)
+    if (!targetLane || !targetLane.ws || targetLane.ws.closed) {
+      return Promise.resolve({ ok: false, error: 'not_connected' })
+    }
+    if (secretRotateInFlight) {
+      return new Promise((resolve) => { secretRotateWaiters.push(resolve) })
+    }
+    secretRotateInFlight = true
+    const reqId = `rot-${Date.now().toString(36)}`
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        secretRotateInFlight = false
+        secretRotateWaiters = secretRotateWaiters.filter((fn) => fn !== wrappedResolve)
+        resolve({ ok: false, error: 'timeout' })
+      }, 15_000)
+      timer.unref?.()
+      const wrappedResolve = (result) => {
+        clearTimeout(timer)
+        resolve(result)
+      }
+      secretRotateWaiters.push(wrappedResolve)
+      sendJson(targetLane.ws, { type: 'rotate-channel-secret', reqId }, true)
+    })
   }
 
   const cleanupBridges = () => {
@@ -881,7 +971,7 @@ export function createGatewayAgent({
     try {
       currentE2eStrict = readLatestE2eStrict()
       const headers = {
-        'X-Agent-Secret': secret,
+        'X-Agent-Secret': currentSecret,
         'X-Agent-Proto': '2',
         'X-Agent-E2E': currentE2eStrict ? 'strict' : 'optional',
         'X-DSH-E2E-Mode': currentE2eStrict ? 'strict' : 'optional',
@@ -928,6 +1018,14 @@ export function createGatewayAgent({
         if (latestStrict !== currentE2eStrict) {
           currentE2eStrict = latestStrict
           sendJson(ws, { type: 'agent-policy', e2eStrict: currentE2eStrict }, true)
+        }
+        if (
+          cleanRotateIntervalMs > 0
+          && (lane.name === 'rt' || !laneMap.has('rt'))
+          && !secretRotateInFlight
+          && (now - lastSecretRotateAt) >= cleanRotateIntervalMs
+        ) {
+          void requestSecretRotation()
         }
         enqueueText(ws, 'ping', true)
       }, HEARTBEAT_INTERVAL_MS)
@@ -1026,6 +1124,12 @@ export function createGatewayAgent({
       try { localHttpAgent.destroy() } catch {}
       writeStatus('stopped')
     },
+    rotateSecretNow() {
+      return requestSecretRotation()
+    },
+    getSecret() {
+      return currentSecret
+    },
   }
 }
 
@@ -1036,11 +1140,32 @@ if (isMain) {
   const HOME = (rawHome || process.env.DSH_REMOTE_HOME || '').replace(/^"|"$/g, '')
   const LOCAL_PORT = Number(rawPort || process.env.DSH_REMOTE_LOCAL_PORT || 44691)
 
+  const identityPath = HOME ? join(HOME, 'state', 'gateway-identity.json') : ''
+  const hubAccountPath = HOME ? join(HOME, 'state', 'hub-account.json') : ''
   let identity = {}
-  if (HOME) {
+  if (identityPath) {
     try {
-      identity = JSON.parse(readFileSync(join(HOME, 'state', 'gateway-identity.json'), 'utf8'))
+      identity = JSON.parse(readFileSync(identityPath, 'utf8'))
     } catch {}
+  }
+
+  const persistRotatedSecret = ({ secret: nextSecret, rotatedAt }) => {
+    if (!nextSecret) return
+    const patchFile = (filePath) => {
+      if (!filePath) return
+      try {
+        const cur = JSON.parse(readFileSync(filePath, 'utf8'))
+        if (!cur || typeof cur !== 'object') return
+        cur.secret = nextSecret
+        cur.secretRotatedAt = rotatedAt || Date.now()
+        const tmp = `${filePath}.${process.pid}.tmp`
+        writeFileSync(tmp, `${JSON.stringify(cur, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 })
+        if (process.platform !== 'win32') { try { chmodSync(tmp, 0o600) } catch {} }
+        renameSync(tmp, filePath)
+      } catch {}
+    }
+    patchFile(identityPath)
+    patchFile(hubAccountPath)
   }
 
   const gatewayUrl = (process.env.DSH_GATEWAY_URL || identity.gatewayUrl || '').trim()
@@ -1079,6 +1204,7 @@ if (isMain) {
     lockE2eStrict,
     configPath,
     statusPath,
+    onSecretRotated: persistRotatedSecret,
   })
   process.on('SIGTERM', () => { agent.stop(); process.exit(0) })
   process.on('SIGINT', () => { agent.stop(); process.exit(0) })

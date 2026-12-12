@@ -20,7 +20,6 @@ import { fileURLToPath } from 'node:url'
 import { acceptKey, WebSocketConnection } from './ws.mjs'
 import { HubAccountStore, RESERVED_SLUGS } from './hub-accounts.mjs'
 import { sendVerificationEmail } from './hub-smtp.mjs'
-import { renderAdminPage, renderAuthPage, renderDeviceEntryPage, renderDevicesPage } from './hub-pages.mjs'
 
 const RESERVED_SEGMENTS = RESERVED_SLUGS
 
@@ -274,55 +273,6 @@ function parseOriginList(raw) {
   return [...new Set(out)]
 }
 
-function isDesktopAppOriginUrl(u) {
-  return (u.protocol === 'app:' || u.protocol === 'dsh:' || u.protocol === 'dsh-app:')
-    && (u.hostname === 'app' || u.hostname === 'localhost')
-}
-
-function isLocalOrPrivateOrigin(origin, selfOrigin = '') {
-  try {
-    const u = new URL(origin)
-    // 允许 DeepSeek Harness Electron 桌面端自定义协议源（dsh-app://app / app://app / dsh://app）
-    if (isDesktopAppOriginUrl(u)) {
-      return true
-    }
-    if (u.protocol !== 'http:' && u.protocol !== 'https:') return false
-    if (selfOrigin && u.origin === selfOrigin) return true
-    const h = u.hostname.toLowerCase()
-    if (h === '127.0.0.1' || h === 'localhost' || h === '[::1]' || h.endsWith('.local')) return true
-    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h)
-    if (m) {
-      const a = Number(m[1])
-      const b = Number(m[2])
-      if (a === 10) return true
-      if (a === 192 && b === 168) return true
-      if (a === 172 && b >= 16 && b <= 31) return true
-      if (a === 100 && b >= 64 && b <= 127) return true // Tailscale CGNAT
-    }
-    return false
-  } catch {
-    return false
-  }
-}
-
-function resolveAllowedEmbedOrigin(candidate, allowedOrigins = [], selfOrigin = '') {
-  const s = String(candidate || '').trim()
-  if (!s) return ''
-  let normalized
-  try {
-    const u = new URL(s)
-    const isDesktopApp = isDesktopAppOriginUrl(u)
-    if (!isDesktopApp && u.protocol !== 'http:' && u.protocol !== 'https:') return ''
-    normalized = isDesktopApp ? `${u.protocol}//${u.host}` : u.origin
-  } catch {
-    return ''
-  }
-  if (allowedOrigins.length > 0) {
-    return allowedOrigins.includes(normalized) ? normalized : ''
-  }
-  return isLocalOrPrivateOrigin(normalized, selfOrigin) ? normalized : ''
-}
-
 function resolveCorsOrigin(req, allowedOrigins = []) {
   if (!allowedOrigins || allowedOrigins.length === 0) return ''
   const origin = String(req.headers.origin || '').trim()
@@ -386,29 +336,6 @@ function sendJson(res, status, obj, extraHeaders = {}) {
     ...extraHeaders,
   })
   res.end(body)
-}
-
-function sendHtml(res, status, html, extraHeaders = {}) {
-  if (res.headersSent || res.writableEnded) return
-  const body = Buffer.from(String(html || ''), 'utf8')
-  res.writeHead(status, {
-    'content-type': 'text/html; charset=utf-8',
-    'content-length': body.length,
-    'cache-control': 'no-store',
-    ...extraHeaders,
-  })
-  res.end(body)
-}
-
-async function readJsonBody(req, maxBytes = 64 * 1024) {
-  const buf = await readRequestBody(req, maxBytes)
-  if (!buf || buf.length === 0) return {}
-  try {
-    const parsed = JSON.parse(buf.toString('utf8'))
-    return parsed && typeof parsed === 'object' ? parsed : {}
-  } catch {
-    throw new Error('invalid_json')
-  }
 }
 
 function acceptUpgradeWithExtraHeaders(req, socket, head, { maxPayload = 64 * 1024 * 1024, extraHeaders = [] } = {}) {
@@ -490,6 +417,17 @@ function readRequestBody(req, maxBytes = MAX_REQ_BODY_BYTES) {
     req.on('end', () => resolve(chunks.length > 0 ? Buffer.concat(chunks) : null))
     req.on('error', reject)
   })
+}
+
+async function readJsonBody(req, maxBytes = 64 * 1024) {
+  const buf = await readRequestBody(req, maxBytes)
+  if (!buf || buf.length === 0) return {}
+  try {
+    const parsed = JSON.parse(buf.toString('utf8'))
+    return parsed && typeof parsed === 'object' ? parsed : {}
+  } catch {
+    throw new Error('invalid_json')
+  }
 }
 
 /** 持久化 hostId → secretHash 存储（对标 Cloudflare DO storage，重启不丢）。 */
@@ -1007,6 +945,40 @@ class HostRoom {
       return
     }
 
+    if (msg.type === 'rotate-channel-secret') {
+      if (!this.accountStore?.rotateHostSecretByHostId) {
+        try {
+          record.ws.sendText(JSON.stringify({
+            type: 'channel-secret-rotate-failed',
+            reqId: String(msg.reqId || ''),
+            error: 'rotation_unsupported',
+          }))
+        } catch {}
+        return
+      }
+      const next = this.accountStore.rotateHostSecretByHostId(this.hostId)
+      if (next?.ok && next.agentSecret) {
+        try {
+          record.ws.sendText(JSON.stringify({
+            type: 'channel-secret-rotated',
+            reqId: String(msg.reqId || ''),
+            hostId: next.hostId,
+            secret: next.agentSecret,
+            rotatedAt: next.rotatedAt,
+          }))
+        } catch {}
+      } else {
+        try {
+          record.ws.sendText(JSON.stringify({
+            type: 'channel-secret-rotate-failed',
+            reqId: String(msg.reqId || ''),
+            error: next?.error || 'rotate_failed',
+          }))
+        } catch {}
+      }
+      return
+    }
+
     if (msg.type === 'res' && msg.id) {
       const entry = this.pending.get(msg.id)
       if (!entry) return
@@ -1182,8 +1154,15 @@ export function createGatewayServer({
   turnstileSitekey = '',
   turnstileSecret = '',
   turnstileVerifier = null,
+  githubClientId = '',
+  githubClientSecret = '',
+  githubCallbackUrl = '',
+  githubFetcher = null,
   adminPassword = '',
   sessionSecret = '',
+  accountTicketSecret = '',
+  appLoginKey = '',
+  appLoginMaxFailures = 8,
   logger = console,
 } = {}) {
   const store = new HostSecretStore(dataDir ? join(dataDir, 'hosts.json') : null)
@@ -1192,7 +1171,6 @@ export function createGatewayServer({
       .map((s) => normalizeRemoteAddr(s))
       .filter(Boolean),
   )
-  const allowedEmbedOrigins = parseOriginList(authEmbedAllowedOrigins)
   const allowedCorsOrigins = parseOriginList(corsAllowedOrigins)
   const resolvedSendMail = typeof sendMail === 'function'
     ? sendMail
@@ -1210,11 +1188,51 @@ export function createGatewayServer({
     adminPassword,
     adminMaxFailures,
     sessionSecret,
+    accountTicketSecret,
     sendMail: resolvedSendMail,
     logger,
   })
   const rooms = new Map() // hostId -> HostRoom
   const clientEntryTemplate = String(clientUrlTemplate || '').trim()
+
+  // ── App 原生登录专用通道 ──
+  // App 不跑浏览器，无法完成 Cloudflare Turnstile 人机验证；用「App 凭据（请求头）+ 每 IP
+  // 与账号的失败次数限速/锁定窗口」替代浏览器人机验证，复用同一套账号口令校验与会话签发。
+  // 普通网页登录不受影响，仍必须经过 Turnstile。
+  const appLoginKeyNormalized = String(appLoginKey || '').trim()
+  const appLoginMaxFailuresValue = Math.max(1, Number(appLoginMaxFailures) || 5)
+  const appLoginLockMs = 15 * 60 * 1000
+  /** @type {Map<string,{failures:number, lockedUntil:number}>} key = ip|email */
+  const appLoginAttempts = new Map()
+  function appLoginBucketKey(ip, email) {
+    return `${normalizeRemoteAddr(ip) || 'unknown'}|${String(email || '').trim().toLowerCase()}`
+  }
+  function appLoginState(ip, email) {
+    const key = appLoginBucketKey(ip, email)
+    const rec = appLoginAttempts.get(key) || { failures: 0, lockedUntil: 0 }
+    if (rec.lockedUntil && rec.lockedUntil <= Date.now()) {
+      rec.failures = 0
+      rec.lockedUntil = 0
+    }
+    appLoginAttempts.set(key, rec)
+    return { key, rec }
+  }
+  function appLoginLocked(rec) {
+    return Boolean(rec.lockedUntil && rec.lockedUntil > Date.now())
+  }
+  function appLoginFail(rec) {
+    rec.failures += 1
+    if (rec.failures >= appLoginMaxFailuresValue) rec.lockedUntil = Date.now() + appLoginLockMs
+  }
+  function appLoginOk(key) {
+    appLoginAttempts.delete(key)
+  }
+
+  function appKeyValid(req) {
+    if (!appLoginKeyNormalized) return false
+    const provided = String(req.headers['x-quaybot-app-key'] || '').trim()
+    return safeEqualHex(provided, appLoginKeyNormalized)
+  }
 
   function getRoom(hostId) {
     const key = String(hostId || '').toLowerCase()
@@ -1252,6 +1270,8 @@ export function createGatewayServer({
     const secureAttr = isHttpsRequest(req) ? '; Secure' : ''
     return `${USER_COOKIE_NAME}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200${secureAttr}`
   }
+
+  const normalizeEmailSafe = (v) => String(v || '').trim().toLowerCase()
 
   function buildEntryUrl(hostId, reqOrigin) {
     const base = String(reqOrigin || publicUrl || '').replace(/\/+$/, '')
@@ -1301,224 +1321,204 @@ export function createGatewayServer({
     const origin = requestOrigin(req)
     const effectivePublicUrl = publicUrl || origin
 
-    // ── 认证页面 ──
-    if (method === 'GET' && (pathname === '/auth' || pathname === '/login' || pathname === '/register' || pathname === '/reset')) {
-      const embed = url.searchParams.get('embed') === '1'
-      const theme = url.searchParams.get('theme') === 'light' ? 'light' : 'dark'
-      const initialMode = url.searchParams.get('mode')
-        || (pathname === '/register' ? 'register' : (pathname === '/reset' ? 'reset' : 'login'))
-      const requestedParentOrigin = url.searchParams.get('parentOrigin') || ''
-      const deviceKey = url.searchParams.get('deviceKey') || ''
-      const deviceLabel = url.searchParams.get('deviceLabel') || ''
-      const rawNext = String(url.searchParams.get('next') || '').trim()
-      const nextPath = rawNext.startsWith('/') && !rawNext.startsWith('//') ? rawNext : '/devices'
-      let selfOrigin = ''
-      try { selfOrigin = effectivePublicUrl ? new URL(effectivePublicUrl).origin : '' } catch {}
-      const targetOrigin = embed ? resolveAllowedEmbedOrigin(requestedParentOrigin, allowedEmbedOrigins, selfOrigin) : ''
-      let targetFrameSource = targetOrigin
-      if (targetOrigin) {
-        try {
-          const tu = new URL(targetOrigin)
-          if (isDesktopAppOriginUrl(tu)) {
-            targetFrameSource = `${targetOrigin} ${tu.protocol}`
-          }
-        } catch {}
-      }
-      const frameAncestors = embed
-        ? (allowedEmbedOrigins.length > 0
-          ? allowedEmbedOrigins.join(' ')
-          : (targetFrameSource || "'none'"))
-        : "'none'"
-      const authSecHeaders = {
-        'content-security-policy': `frame-ancestors ${frameAncestors}`,
-        'referrer-policy': 'no-referrer',
-        'x-content-type-options': 'nosniff',
-        ...(frameAncestors === "'none'" ? { 'x-frame-options': 'DENY' } : {}),
-      }
-      sendHtml(res, 200, renderAuthPage({
-        sitekey: turnstileSitekey,
-        publicUrl: effectivePublicUrl,
-        embed,
-        targetOrigin,
-        randomSlug,
-        theme,
-        initialMode,
-        deviceKey,
-        deviceLabel,
-        nextPath,
-      }), authSecHeaders)
-      return true
-    }
+    // ── 浏览器页面 / 网页登录已移除：本网关仅服务 bot 客户端（public-bot / dsh-bot）。
+    // 账号接口只保留带 X-QuayBot-App-Key 的 App 通道，见下方 /api/auth/app-*。
 
-    // ── 我的设备（多主机）页面 ──
-    if (method === 'GET' && (pathname === '/devices' || pathname === '/account')) {
+    // ── GitHub OAuth 网页 / 插件 / App 回调全部移除（浏览器登录流程）──
+    // ── 账号认证接口（浏览器版 send-code / register / login 已移除，仅保留 App 版）──
+    // 账号免密绑定票据：已登录账号凭会话 Cookie 为名下某台设备换取短期票据，
+    // App 用票据在宿主机 E2EE bind（auth=account）免设备密码直连。
+    if (method === 'GET' && pathname === '/api/auth/app-ticket') {
       const email = currentUserEmail(req)
       if (!email) {
-        res.writeHead(302, { location: '/auth?next=/devices', 'cache-control': 'no-store' })
-        res.end()
+        sendJson(res, 401, { ok: false, error: 'account_session_required', message: '请先登录账号' })
         return true
       }
-      const hosts = describeHosts(email, effectivePublicUrl)
-      sendHtml(res, 200, renderDevicesPage({
-        email,
-        accountSlug: accountStore.getUserByEmail(email)?.slug || '',
-        hosts,
-        publicUrl: effectivePublicUrl,
-        randomSlug,
-      }), {
-        'content-security-policy': "frame-ancestors 'none'",
-        'referrer-policy': 'no-referrer',
-        'x-content-type-options': 'nosniff',
-        'x-frame-options': 'DENY',
-        'cache-control': 'no-store',
-      })
+      const hostId = String(url.searchParams.get('hostId') || '').trim().toLowerCase()
+      if (!hostId) {
+        sendJson(res, 400, { ok: false, error: 'host_id_required', message: '缺少 hostId' })
+        return true
+      }
+      // 只允许为本账号名下的设备签票，防止给别人的 hostId 签票越权。
+      const owns = describeHosts(email, effectivePublicUrl).some((h) => h.hostId.toLowerCase() === hostId)
+      if (!owns) {
+        sendJson(res, 403, { ok: false, error: 'host_not_owned', message: '该设备不属于当前账号' })
+        return true
+      }
+      const ticket = accountStore.issueAccountTicket({ email, hostId })
+      if (!ticket) {
+        sendJson(res, 500, { ok: false, error: 'ticket_failed', message: '票据签发失败' })
+        return true
+      }
+      // 宿主机验签所需的派密钥公开参数固定，App 端只需 ticket 即可派生 bindKey。
+      sendJson(res, 200, { ok: true, ticket, hostId, expiresInSec: 600 })
       return true
     }
 
-    // ── 账号认证 API ──
-    if (method === 'POST' && pathname === '/api/auth/send-code') {
+    // ── App 原生登录通道 ──
+    // 浏览器网页登录必经 Turnstile；原生 App 无浏览器人机验证能力，改用 App 凭据请求头
+    // + 每（IP,账号）失败次数限速。凭据由服务端 DSH_APP_LOGIN_KEY 配置，未配置时该通道关闭。
+    if (pathname === '/api/auth/app-check') {
+      if (method !== 'GET' && method !== 'HEAD') {
+        sendJson(res, 405, { ok: false, error: 'method_not_allowed' })
+        return true
+      }
+      const provided = String(req.headers['x-quaybot-app-key'] || '').trim()
+      const enabled = Boolean(appLoginKeyNormalized) && safeEqualHex(provided, appLoginKeyNormalized)
+      sendJson(res, 200, { ok: true, enabled })
+      return true
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/app-login') {
+      if (!appLoginKeyNormalized) {
+        sendJson(res, 404, { ok: false, error: 'app_login_disabled', message: '服务端未开启 App 登录通道' })
+        return true
+      }
+      const provided = String(req.headers['x-quaybot-app-key'] || '').trim()
+      if (!safeEqualHex(provided, appLoginKeyNormalized)) {
+        sendJson(res, 401, { ok: false, error: 'invalid_app_key', message: '客户端凭据无效' })
+        return true
+      }
       let body
-      try { body = await readJsonBody(req) } catch { return sendJson(res, 400, { ok: false, error: 'invalid_json', message: '请求格式错误' }), true }
-      const r = await accountStore.sendEmailCode({
+      try { body = await readJsonBody(req) } catch {
+        return sendJson(res, 400, { ok: false, error: 'invalid_json', message: '请求格式错误' }), true
+      }
+      const email = normalizeEmailSafe(body.email)
+      const { key, rec } = appLoginState(remoteIp, email)
+      if (appLoginLocked(rec)) {
+        const waitSec = Math.max(1, Math.ceil((rec.lockedUntil - Date.now()) / 1000))
+        sendJson(res, 429, { ok: false, error: 'too_many_attempts', message: `登录失败次数过多，请在 ${waitSec} 秒后重试` })
+        return true
+      }
+      const r = await accountStore.login({
         email: body.email,
-        purpose: body.purpose,
+        password: body.password,
+        // App 通道以凭据+限速替代人机验证，显式跳过 Turnstile
+        skipTurnstile: true,
+        rotateAgentSecret: false,
         remoteIp,
         reqOrigin: origin,
       })
+      if (!r.ok) {
+        appLoginFail(rec)
+        sendJson(res, r.status || 401, r)
+        return true
+      }
+      appLoginOk(key)
+      if (r.ok && r.user?.email) {
+        // bot 客户端自动登记：同账号多设备分配 remote1/remote2…，回传一次性 agentSecret
+        if (body.registerDevice === true) {
+          const enrolled = accountStore.enrollDeviceHost({
+            email: r.user.email,
+            deviceKey: body.deviceKey,
+            deviceLabel: body.deviceLabel,
+            isHostOnline: (hid) => (rooms.get(hid)?.allAgents?.size || 0) > 0,
+            reqOrigin: effectivePublicUrl,
+          })
+          if (!enrolled.ok) {
+            sendJson(res, enrolled.status || 400, enrolled, { 'set-cookie': userCookieHeader(r.user.email, req) })
+            return true
+          }
+          if (enrolled.rotated) rooms.get(enrolled.hostId)?.kickAll('host secret rotated')
+          Object.assign(r.user, {
+            hostId: enrolled.hostId,
+            agentSecret: enrolled.agentSecret,
+            agentSecretIssued: true,
+            publicUrl: enrolled.host.publicUrl,
+            deviceLabel: enrolled.host.label,
+            deviceCreated: enrolled.created,
+          })
+        }
+        r.user.hosts = describeHosts(r.user.email, effectivePublicUrl)
+      }
+      sendJson(res, 200, r,
+        r.ok && r.user?.email ? { 'set-cookie': userCookieHeader(r.user.email, req) } : {})
+      return true
+    }
+
+    // ── App 原生账号管理：发验证码 / 注册 / 找回 ──
+    // 这些端点与 app-login 一样用 App 凭据头替代浏览器 Turnstile。
+    const appAuthDenied = () => sendJson(res, 401, { ok: false, error: 'invalid_app_key', message: '客户端凭据无效' })
+    if (!appLoginKeyNormalized && (
+      pathname === '/api/auth/app-send-code' ||
+      pathname === '/api/auth/app-register' ||
+      pathname === '/api/auth/app-reset-password' ||
+      pathname === '/api/auth/app-rotate-secret'
+    )) {
+      sendJson(res, 404, { ok: false, error: 'app_login_disabled', message: '服务端未开启 App 账号通道' })
+      return true
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/app-send-code') {
+      if (!appKeyValid(req)) return appAuthDenied(), true
+      let body
+      try { body = await readJsonBody(req) } catch { return sendJson(res, 400, { ok: false, error: 'invalid_json', message: '请求格式错误' }), true }
+      const r = await accountStore.sendEmailCode({ email: body.email, purpose: body.purpose, remoteIp, reqOrigin: origin })
       sendJson(res, r.status || (r.ok ? 200 : 400), r)
       return true
     }
 
-    if (method === 'POST' && pathname === '/api/auth/register') {
+    if (method === 'POST' && pathname === '/api/auth/app-register') {
+      if (!appKeyValid(req)) return appAuthDenied(), true
       let body
       try { body = await readJsonBody(req) } catch { return sendJson(res, 400, { ok: false, error: 'invalid_json', message: '请求格式错误' }), true }
       const r = await accountStore.register({
-        email: body.email,
-        code: body.code,
-        password: body.password,
-        confirmPassword: body.confirmPassword,
-        turnstileToken: body.turnstileToken,
-        deviceKey: body.deviceKey,
-        deviceLabel: body.deviceLabel,
-        remoteIp,
-        reqOrigin: origin,
+        email: body.email, code: body.code, password: body.password, confirmPassword: body.confirmPassword,
+        skipTurnstile: true, rotateAgentSecret: false, remoteIp, reqOrigin: origin,
       })
       if (r.ok && r.user?.email) {
-        const hosts = describeHosts(r.user.email, effectivePublicUrl)
-        r.user.hosts = hosts
-        if (body.registerDevice === true && hosts[0]) {
-          r.user.hostId = hosts[0].hostId
-          r.user.publicUrl = hosts[0].publicUrl
-          r.user.deviceLabel = hosts[0].label
-          r.user.deviceCreated = true
+        if (body.registerDevice === true) {
+          const enrolled = accountStore.enrollDeviceHost({
+            email: r.user.email,
+            deviceKey: body.deviceKey,
+            deviceLabel: body.deviceLabel,
+            isHostOnline: (hid) => (rooms.get(hid)?.allAgents?.size || 0) > 0,
+            reqOrigin: effectivePublicUrl,
+          })
+          if (enrolled.ok) {
+            Object.assign(r.user, {
+              hostId: enrolled.hostId,
+              agentSecret: enrolled.agentSecret,
+              agentSecretIssued: true,
+              publicUrl: enrolled.host.publicUrl,
+              deviceLabel: enrolled.host.label,
+              deviceCreated: enrolled.created,
+            })
+          }
         }
+        r.user.hosts = describeHosts(r.user.email, effectivePublicUrl)
       }
       sendJson(res, r.status || (r.ok ? 201 : 400), r,
         r.ok && r.user?.email ? { 'set-cookie': userCookieHeader(r.user.email, req) } : {})
       return true
     }
 
-    if (method === 'POST' && pathname === '/api/auth/login') {
+    if (method === 'POST' && pathname === '/api/auth/app-reset-password') {
+      if (!appKeyValid(req)) return appAuthDenied(), true
       let body
       try { body = await readJsonBody(req) } catch { return sendJson(res, 400, { ok: false, error: 'invalid_json', message: '请求格式错误' }), true }
-      const r = await accountStore.login({
-        email: body.email,
-        password: body.password,
-        turnstileToken: body.turnstileToken,
-        // 普通网页登录绝不轮换已有设备密钥，避免在线宿主机被无声踢下线
-        rotateAgentSecret: false,
-        remoteIp,
-        reqOrigin: origin,
+      const r = await accountStore.resetPassword({
+        email: body.email, code: body.code, password: body.password, confirmPassword: body.confirmPassword,
+        skipTurnstile: true, rotateAgentSecret: body.rotateAgentSecret !== false, remoteIp, reqOrigin: origin,
       })
-      if (r.ok && r.user?.email && body.registerDevice === true) {
-        // 插件通道二登录：自动将当前宿主机加入设备列表（同机复用，新机自动分配 remote2/remote3…），互不顶号
-        const enrolled = accountStore.enrollDeviceHost({
-          email: r.user.email,
-          deviceKey: body.deviceKey,
-          deviceLabel: body.deviceLabel,
-          isHostOnline: (hid) => (rooms.get(hid)?.allAgents?.size || 0) > 0,
-          reqOrigin: effectivePublicUrl,
-        })
-        if (!enrolled.ok) {
-          sendJson(res, enrolled.status || 400, enrolled, { 'set-cookie': userCookieHeader(r.user.email, req) })
-          return true
-        }
-        if (enrolled.rotated) {
-          rooms.get(enrolled.hostId)?.kickAll('host secret rotated')
-        }
-        r.user.hostId = enrolled.hostId
-        r.user.agentSecret = enrolled.agentSecret
-        r.user.agentSecretIssued = true
-        r.user.publicUrl = enrolled.host.publicUrl
-        r.user.deviceLabel = enrolled.host.label
-        r.user.deviceCreated = enrolled.created
-      }
-      if (r.ok && r.user?.email) {
-        r.user.hosts = describeHosts(r.user.email, effectivePublicUrl)
-      }
-      sendJson(res, r.status || (r.ok ? 200 : 401), r,
+      if (r.ok && r.user?.email) r.user.hosts = describeHosts(r.user.email, effectivePublicUrl)
+      sendJson(res, r.status || (r.ok ? 200 : 400), r,
         r.ok && r.user?.email ? { 'set-cookie': userCookieHeader(r.user.email, req) } : {})
       return true
     }
 
-    if (method === 'POST' && pathname === '/api/auth/rotate-secret') {
+    // bot 客户端轮换通道密钥：旧密钥立即失效并踢掉在线旧 Agent
+    if (method === 'POST' && pathname === '/api/auth/app-rotate-secret') {
+      if (!appKeyValid(req)) return appAuthDenied(), true
       let body
       try { body = await readJsonBody(req) } catch { return sendJson(res, 400, { ok: false, error: 'invalid_json', message: '请求格式错误' }), true }
       const r = await accountStore.login({
-        email: body.email,
-        password: body.password,
-        turnstileToken: body.turnstileToken,
-        rotateAgentSecret: true,
-        remoteIp,
-        reqOrigin: origin,
+        email: body.email, password: body.password, skipTurnstile: true,
+        rotateAgentSecret: true, remoteIp, reqOrigin: origin,
       })
-      if (r.ok && r.rotated && r.user?.slug) {
-        rooms.get(r.user.slug)?.kickAll('agent secret rotated')
-      }
-      sendJson(res, r.status || (r.ok ? 200 : 401), r)
-      return true
-    }
-
-    if (method === 'POST' && pathname === '/api/auth/reset-password') {
-      let body
-      try { body = await readJsonBody(req) } catch { return sendJson(res, 400, { ok: false, error: 'invalid_json', message: '请求格式错误' }), true }
-      const enrollFromPlugin = body.registerDevice === true
-      const r = await accountStore.resetPassword({
-        email: body.email,
-        code: body.code,
-        password: body.password,
-        confirmPassword: body.confirmPassword,
-        turnstileToken: body.turnstileToken,
-        rotateAgentSecret: enrollFromPlugin ? false : (body.rotateAgentSecret !== false),
-        remoteIp,
-        reqOrigin: origin,
-      })
-      if (r.ok && r.user?.email && enrollFromPlugin) {
-        const enrolled = accountStore.enrollDeviceHost({
-          email: r.user.email,
-          deviceKey: body.deviceKey,
-          deviceLabel: body.deviceLabel,
-          isHostOnline: (hid) => (rooms.get(hid)?.allAgents?.size || 0) > 0,
-          reqOrigin: effectivePublicUrl,
-        })
-        if (!enrolled.ok) {
-          sendJson(res, enrolled.status || 400, enrolled, { 'set-cookie': userCookieHeader(r.user.email, req) })
-          return true
-        }
-        if (enrolled.rotated) {
-          rooms.get(enrolled.hostId)?.kickAll('host secret rotated')
-        }
-        r.user.hostId = enrolled.hostId
-        r.user.agentSecret = enrolled.agentSecret
-        r.user.agentSecretIssued = true
-        r.user.publicUrl = enrolled.host.publicUrl
-        r.user.deviceLabel = enrolled.host.label
-        r.user.deviceCreated = enrolled.created
-      } else if (r.ok && r.rotated && r.user?.email) {
-        kickUserHosts(r.user.email, 'agent secret rotated')
-      }
+      if (r.ok && r.rotated && r.user?.slug) rooms.get(r.user.slug)?.kickAll('agent secret rotated')
       if (r.ok && r.user?.email) r.user.hosts = describeHosts(r.user.email, effectivePublicUrl)
-      sendJson(res, r.status || (r.ok ? 200 : 400), r,
+      sendJson(res, r.status || (r.ok ? 200 : 401), r,
         r.ok && r.user?.email ? { 'set-cookie': userCookieHeader(r.user.email, req) } : {})
       return true
     }
@@ -1610,35 +1610,18 @@ export function createGatewayServer({
       'x-robots-tag': 'noindex, nofollow',
     }
 
-    // 前置 IP 封禁拦截：已被封禁的 IP 禁止访问管理面板页面与所有管理接口
+    // 前置 IP 封禁拦截：已被封禁的 IP 禁止访问所有管理接口（管理面板 HTML 已移除）
     const bannedRec = accountStore.isAdminIpBanned(remoteIp)
     if (bannedRec) {
-      if (pathname.startsWith('/api/')) {
-        sendJson(res, 403, {
-          ok: false,
-          error: 'ip_banned',
-          banned: true,
-          ip: bannedRec.ip,
-          failures: bannedRec.failures,
-          bannedAt: bannedRec.bannedAt,
-          message: '当前 IP 因多次管理员密码尝试错误已被封禁',
-        }, secHeaders)
-      } else {
-        sendHtml(
-          res,
-          403,
-          `<!doctype html><meta charset="utf-8"><title>403 Forbidden</title><body style="font-family:system-ui,-apple-system,sans-serif;background:#0b101b;color:#f1f5f9;display:grid;place-items:center;min-height:100vh;margin:0;padding:16px"><div style="max-width:440px;width:100%;padding:28px;border:1px solid #7f1d1d;border-radius:16px;background:#131b2b"><h2 style="margin:0 0 10px;color:#f87171">访问已被拒绝 (IP 已封禁)</h2><p style="color:#94a3b8;margin:0;line-height:1.65;font-size:14px">当前 IP 因管理员密码连续错误达到上限已被封禁，请联系服务器管理员处理。</p></div></body>`,
-          secHeaders,
-        )
-      }
-      return true
-    }
-
-    if (method === 'GET' && (pathname === '/' || pathname === '/admin' || pathname === '/admin/')) {
-      sendHtml(res, 200, renderAdminPage({
-        publicUrl: effectivePublicUrl,
-        authenticated: isAdminAuthed(req),
-      }), secHeaders)
+      sendJson(res, 403, {
+        ok: false,
+        error: 'ip_banned',
+        banned: true,
+        ip: bannedRec.ip,
+        failures: bannedRec.failures,
+        bannedAt: bannedRec.bannedAt,
+        message: '当前 IP 因多次管理员密码尝试错误已被封禁',
+      }, secHeaders)
       return true
     }
 
@@ -1784,15 +1767,9 @@ export function createGatewayServer({
       return sendJson(res, 404, { error: 'not_found' })
     }
 
-    // 控制面路由（认证页、账号 API）优先处理，避免被 Cookie 里的 dsh-auth-gw-host 劫持
+    // 控制面路由仅保留 bot 账号 API（浏览器页面已全部移除）
     if (
-      url.pathname === '/auth'
-      || url.pathname === '/login'
-      || url.pathname === '/register'
-      || url.pathname === '/reset'
-      || url.pathname === '/devices'
-      || url.pathname === '/account'
-      || url.pathname.startsWith('/api/auth/')
+      url.pathname.startsWith('/api/auth/')
       || url.pathname.startsWith('/api/account/')
     ) {
       handleControlRoutes(req, res, url).then((handled) => {
@@ -1808,23 +1785,8 @@ export function createGatewayServer({
       resolveHostId: (id) => accountStore.findHostByHostId(id)?.host?.hostId || '',
     })
     if (!resolved) {
-      // 已登录的账号直接进入「我的设备」，不再看落地页
-      if (req.method === 'GET' && url.pathname === '/' && currentUserEmail(req)) {
-        res.writeHead(302, { location: '/devices', 'cache-control': 'no-store' })
-        res.end()
-        return
-      }
-      const accept = String(req.headers.accept || '')
-      if (req.method === 'GET' && accept.includes('text/html')) {
-        sendHtml(
-          res,
-          200,
-          `<!doctype html><meta charset="utf-8"><title>QuayRemote 自建直连中转网关</title><body style="font-family:system-ui,-apple-system,sans-serif;background:#0b101b;color:#f1f5f9;display:grid;place-items:center;min-height:100vh;margin:0;padding:16px"><div style="max-width:460px;width:100%;padding:28px;border:1px solid #24314a;border-radius:16px;background:#131b2b"><h2 style="margin:0 0 10px">QuayRemote 自建直连中转网关</h2><p style="color:#94a3b8;margin:0 0 18px;line-height:1.65;font-size:14px">请先注册并登录中转账号以获取专属中转通道。中转账号密码与 DSH 远程解锁密钥完全隔离，中转服务器仅盲转发加密数据帧。</p><div style="display:flex;gap:10px;flex-wrap:wrap"><a href="/auth" style="padding:10px 16px;border-radius:9px;background:#3b82f6;color:#fff;text-decoration:none;font-weight:600;font-size:13.5px">账号登录 / 注册</a></div></div></body>`,
-          { 'x-frame-options': 'DENY', 'content-security-policy': "frame-ancestors 'none'" },
-        )
-        return
-      }
-      return sendJson(res, 404, { error: 'missing_host', hint: 'login at /auth or use your dedicated /<slug>/ link' })
+      // bot 网关不提供任何浏览器页面：无 host 只返回 JSON，不渲染落地页/登录页
+      return sendJson(res, 404, { error: 'missing_host', hint: 'use your dedicated /<slug>/remoteN link' })
     }
 
     const acct = accountStore.getUserBySlug(resolved.hostId)
@@ -1832,58 +1794,7 @@ export function createGatewayServer({
       return sendJson(res, 403, { error: 'account_disabled', hostId: resolved.hostId })
     }
 
-    // 网页已登录账号且绑定多台设备时，访问账号总路径 /<accountSlug> 直接跳到多设备远控列表 /devices
-    if (
-      acct
-      && req.method === 'GET'
-      && String(req.headers.accept || '').includes('text/html')
-      && (url.pathname === `/${acct.slug}` || url.pathname === `/${acct.slug}/`)
-      && currentUserEmail(req) === acct.email
-      && Array.isArray(acct.hosts)
-      && acct.hosts.length > 1
-    ) {
-      res.writeHead(302, { location: '/devices', 'cache-control': 'no-store' })
-      res.end()
-      return
-    }
-
     const room = getRoom(resolved.hostId)
-
-    // 浏览器直接打开设备入口 /<账号>/remoteN：严格模式下宿主机不下发明文解锁页，
-    // 由网关给出落地页（无任何密钥），避免用户看到裸 403 JSON。
-    const entryPath = resolved.stripPrefix
-    const entryStats = room.getStatsSnapshot()
-    if (
-      req.method === 'GET'
-      && entryPath
-      && (url.pathname === entryPath || url.pathname === `${entryPath}/`)
-      && String(req.headers.accept || '').includes('text/html')
-      && (blindRelayOnly || !entryStats.online)
-    ) {
-      const found = accountStore.findHostByHostId(resolved.hostId)
-      const stats = entryStats
-      const deviceBase = String(publicUrl || requestOrigin(req) || '').replace(/\/+$/, '')
-      const clientUrl = clientEntryTemplate
-        ? clientEntryTemplate.replace(/\{hostId\}/g, encodeURIComponent(resolved.hostId)).replace(/\{host\}/g, encodeURIComponent(resolved.hostId))
-        : ''
-      sendHtml(res, 200, renderDeviceEntryPage({
-        hostId: resolved.hostId,
-        label: found?.host?.label || '设备',
-        accountSlug: found?.user?.slug || '',
-        online: Boolean(stats.online),
-        publicUrl: `${deviceBase}/${resolved.hostId}`,
-        clientUrl,
-        gatewayUrl: deviceBase,
-      }), {
-        'cache-control': 'no-store',
-        'referrer-policy': 'no-referrer',
-        'x-content-type-options': 'nosniff',
-        'x-frame-options': 'DENY',
-        'content-security-policy': "frame-ancestors 'none'",
-      })
-      return
-    }
-
     const upstreamPath = stripHostPrefixPath(url.pathname, resolved.stripPrefix)
     room.handleHttp(req, res, url, {
       upstreamPath,
@@ -2090,7 +2001,8 @@ if (isMain) {
   const trustedProxyIps = process.env.DSH_TRUSTED_PROXIES !== undefined
     ? process.env.DSH_TRUSTED_PROXIES.split(',').map((s) => s.trim()).filter(Boolean)
     : ['127.0.0.1', '::1']
-  const authEmbedAllowedOrigins = parseOriginList(process.env.DSH_AUTH_ALLOWED_ORIGINS || '')
+  // 浏览器页面与内嵌登录已移除，embed 来源白名单不再使用。
+  const authEmbedAllowedOrigins = []
   const corsAllowedOrigins = parseOriginList(process.env.DSH_CORS_ALLOWED_ORIGINS || '')
   const smtp = process.env.DSH_SMTP_USER && process.env.DSH_SMTP_PASS
     ? {
@@ -2102,8 +2014,14 @@ if (isMain) {
     : null
   const turnstileSitekey = process.env.DSH_TURNSTILE_SITEKEY || ''
   const turnstileSecret = process.env.DSH_TURNSTILE_SECRET || ''
+  const githubClientId = process.env.DSH_GITHUB_CLIENT_ID || ''
+  const githubClientSecret = process.env.DSH_GITHUB_CLIENT_SECRET || ''
+  const githubCallbackUrl = process.env.DSH_GITHUB_CALLBACK_URL || ''
   const adminPassword = process.env.DSH_ADMIN_PASSWORD || ''
   const sessionSecret = process.env.DSH_HUB_SESSION_SECRET || ''
+  const accountTicketSecret = process.env.DSH_ACCOUNT_TICKET_SECRET || ''
+  const appLoginKey = process.env.DSH_APP_LOGIN_KEY || ''
+  const appLoginMaxFailures = Math.max(1, Number(process.env.DSH_APP_LOGIN_MAX_FAILURES || 5))
 
   const hub = createGatewayServer({
     host,
@@ -2123,15 +2041,21 @@ if (isMain) {
     smtp,
     turnstileSitekey,
     turnstileSecret,
+    githubClientId,
+    githubClientSecret,
+    githubCallbackUrl,
     adminPassword,
     sessionSecret,
+    accountTicketSecret,
+    appLoginKey,
+    appLoginMaxFailures,
     logger: console,
   })
   hub.listen().then((addr) => {
     const adminInfo = addr.adminAddress
       ? `http://${addr.adminAddress.address}:${addr.adminAddress.port} (maxFailures=${adminMaxFailures})`
       : 'disabled'
-    console.log(`[dsh-gateway-hub] listening on http://${addr.address}:${addr.port}, admin=${adminInfo} (dataDir=${dataDir}, requireAccount=${requireAccount}, randomSlug=${randomSlug}, blindRelayOnly=${blindRelayOnly}, smtp=${Boolean(smtp)}, turnstile=${Boolean(turnstileSitekey && turnstileSecret)})`)
+    console.log(`[dsh-gateway-hub] listening on http://${addr.address}:${addr.port}, admin=${adminInfo} (dataDir=${dataDir}, requireAccount=${requireAccount}, randomSlug=${randomSlug}, blindRelayOnly=${blindRelayOnly}, smtp=${Boolean(smtp)}, appLogin=${Boolean(appLoginKey)})`)
   }).catch((err) => {
     console.error(`[dsh-gateway-hub] failed to start:`, err)
     process.exit(1)

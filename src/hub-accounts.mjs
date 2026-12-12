@@ -139,6 +139,21 @@ function verifyPassword(password, salt, expectedHash) {
   }
 }
 
+/** GitHub 用户 ID 必须是纯数字（GitHub 官方永不复用），杜绝以 login 名冒充身份。 */
+function isValidGithubId(id) {
+  const s = String(id ?? '')
+  return /^[1-9][0-9]{0,18}$/.test(s)
+}
+
+/** 用 GitHub 公开邮箱/主邮箱构造中转账号邮箱；无公开邮箱时回退到 `<id>@users.noreply.github.com`。 */
+function githubIdentityEmail(profile) {
+  const explicit = normalizeEmail(profile?.email || '')
+  if (isValidEmail(explicit)) return explicit
+  const gid = String(profile?.id ?? '')
+  if (isValidGithubId(gid)) return normalizeEmail(`${gid}+github@users.noreply.github.com`)
+  return ''
+}
+
 export async function verifyTurnstileToken({ secret, token, remoteIp, verifier = null }) {
   if (typeof verifier === 'function') {
     return verifier({ secret, token, remoteIp })
@@ -191,6 +206,7 @@ export class HubAccountStore {
     adminPassword = '',
     adminMaxFailures = DEFAULT_ADMIN_MAX_FAILURES,
     sessionSecret = '',
+    accountTicketSecret = '',
     sendMail = null,
     logger = console,
   } = {}) {
@@ -206,6 +222,9 @@ export class HubAccountStore {
     this.adminPassword = String(adminPassword || '').trim()
     this.adminMaxFailures = Math.max(1, Number(adminMaxFailures) || DEFAULT_ADMIN_MAX_FAILURES)
     this.sessionSecret = String(sessionSecret || '').trim() || randomBytes(32).toString('hex')
+    // 账号票据签名密钥：宿主机插件需持有同一把来验签；未配置时回退到 sessionSecret 派生（单机自测）。
+    this.accountTicketSecret = String(accountTicketSecret || '').trim()
+      || createHmac('sha256', this.sessionSecret).update('dsh-account-ticket-v1').digest('hex')
     this.sendMail = sendMail
     this.logger = logger
 
@@ -215,6 +234,10 @@ export class HubAccountStore {
     this.emailBySlug = new Map()
     /** @type {Map<string, string>} account slug -> email */
     this.emailByAccountSlug = new Map()
+    /** @type {Map<string, string>} `github:<numericId>` -> email（OAuth 身份到中转账号的绑定索引） */
+    this.emailByGithubId = new Map()
+    /** @type {Map<string, { email: string, expiresAt: number }>} 一次性 OAuth state（防 CSRF） */
+    this.githubStates = new Map()
     /** @type {Map<string, { code: string, purpose: string, expiresAt: number, sentAt: number, tries: number }>} */
     this.codes = new Map()
     /** @type {Map<string, object>} slug -> persisted telemetry record */
@@ -290,6 +313,10 @@ export class HubAccountStore {
             }
             this.usersByEmail.set(email, rec)
             this.emailByAccountSlug.set(slug, email)
+            // GitHub OAuth 绑定索引：仅信任已验证落盘的 github.id（数字），忽略任何自由文本
+            if (rec.github && isValidGithubId(rec.github.id)) {
+              this.emailByGithubId.set(`github:${rec.github.id}`, email)
+            }
             for (const host of rec.hosts) {
               this.emailBySlug.set(host.hostId, email)
             }
@@ -602,6 +629,7 @@ export class HubAccountStore {
     turnstileToken,
     deviceKey = '',
     deviceLabel = '',
+    skipTurnstile = false,
     remoteIp = '',
     reqOrigin = '',
   }) {
@@ -609,12 +637,15 @@ export class HubAccountStore {
     if (!isValidEmail(email)) {
       return { ok: false, status: 400, error: 'invalid_email', message: '请输入有效的电子邮箱地址' }
     }
-    const tsCheck = await verifyTurnstileToken({
-      secret: this.turnstileSecret,
-      token: turnstileToken,
-      remoteIp,
-      verifier: this.turnstileVerifier,
-    })
+    // skipTurnstile 只由服务端 App 专用通道（appKey 校验 + 邮箱验证码）内部传入
+    const tsCheck = skipTurnstile
+      ? { ok: true, bypassed: true }
+      : await verifyTurnstileToken({
+        secret: this.turnstileSecret,
+        token: turnstileToken,
+        remoteIp,
+        verifier: this.turnstileVerifier,
+      })
     if (!tsCheck.ok) {
       return { ok: false, status: 403, error: tsCheck.error, message: tsCheck.message }
     }
@@ -694,6 +725,7 @@ export class HubAccountStore {
     password,
     turnstileToken,
     rotateAgentSecret = false,
+    skipTurnstile = false,
     remoteIp = '',
     reqOrigin = '',
   }) {
@@ -701,12 +733,16 @@ export class HubAccountStore {
     if (!isValidEmail(email)) {
       return { ok: false, status: 400, error: 'invalid_email', message: '请输入有效的电子邮箱地址' }
     }
-    const tsCheck = await verifyTurnstileToken({
-      secret: this.turnstileSecret,
-      token: turnstileToken,
-      remoteIp,
-      verifier: this.turnstileVerifier,
-    })
+    // skipTurnstile 只由服务端 App 专用通道（appKey 校验 + 速率限制）内部传入；
+    // 普通网页登录绝不带此参数，人机验证照旧。
+    const tsCheck = skipTurnstile
+      ? { ok: true, bypassed: true }
+      : await verifyTurnstileToken({
+        secret: this.turnstileSecret,
+        token: turnstileToken,
+        remoteIp,
+        verifier: this.turnstileVerifier,
+      })
     if (!tsCheck.ok) {
       return { ok: false, status: 403, error: tsCheck.error, message: tsCheck.message }
     }
@@ -758,6 +794,198 @@ export class HubAccountStore {
     }
   }
 
+  // ── GitHub OAuth 授权登录 ────────────────────────────────────────────────────
+
+  /**
+   * 生成一次性 OAuth state（10 分钟有效、消费即焚），用于 /api/auth/github/start。
+   */
+  createGithubState({ email = '', purpose = 'login', remoteIp = '', app = false, deviceKey = '', deviceLabel = '', returnUrl = '' } = {}) {
+    // 顺手清理过期 state，避免长时间运行时内存膨胀
+    const now = Date.now()
+    for (const [key, rec] of this.githubStates) {
+      if (!rec || rec.expiresAt <= now) this.githubStates.delete(key)
+    }
+    const state = randomBytes(24).toString('base64url')
+    this.githubStates.set(state, {
+      email: normalizeEmail(email),
+      purpose: purpose === 'bind' ? 'bind' : 'login',
+      app: Boolean(app),
+      deviceKey: sanitizeDeviceKey(deviceKey),
+      deviceLabel: sanitizeDeviceLabel(deviceLabel),
+      returnUrl: String(returnUrl || '').slice(0, 1000),
+      ip: String(remoteIp || ''),
+      expiresAt: now + 10 * 60 * 1000,
+    })
+    return state
+  }
+
+  /** 校验并消费 OAuth state；返回绑定上下文或 null。 */
+  consumeGithubState(state) {
+    const key = String(state || '')
+    const rec = this.githubStates.get(key)
+    if (!rec) return null
+    this.githubStates.delete(key)
+    if (rec.expiresAt <= Date.now()) return null
+    return rec
+  }
+
+  /**
+   * 用已核验的 GitHub 身份登录：命中已绑定 github.id -> 直接登录；
+   * 命中 state 中携带的邮箱且为 bind 目的 -> 绑定到该现有账号；
+   * 否则按 GitHub 身份新建中转账号（无密码，需后续设置本地中转密码）。
+   * github.id 全局唯一，杜绝两个账号争抢同一身份。
+   */
+  githubLoginOrCreate({
+    profile,
+    stateRec = null,
+    remoteIp = '',
+    reqOrigin = '',
+  } = {}) {
+    const gid = String(profile?.id ?? '')
+    if (!isValidGithubId(gid)) {
+      return { ok: false, status: 400, error: 'invalid_github_id', message: 'GitHub 身份无效' }
+    }
+    const bindingKey = `github:${gid}`
+    let user = null
+    let created = false
+    let linked = false
+
+    // 1) 已绑定身份直接登录
+    const boundEmail = this.emailByGithubId.get(bindingKey)
+    if (boundEmail) user = this.usersByEmail.get(boundEmail) || null
+
+    // 2) 插件/网页主动绑定：把身份挂到 state 指定的现有账号
+    if (!user && stateRec?.purpose === 'bind' && stateRec.email) {
+      const target = this.usersByEmail.get(stateRec.email)
+      if (target) {
+        const owner = this.emailByGithubId.get(bindingKey)
+        if (owner && owner !== target.email) {
+          return { ok: false, status: 409, error: 'github_already_linked', message: '该 GitHub 账号已绑定到其它中转账号' }
+        }
+        user = target
+      }
+    }
+
+    // 3) 全新用户：按 GitHub 身份建号
+    if (!user) {
+      let email = githubIdentityEmail(profile)
+      if (this.usersByEmail.has(email)) {
+        // 邮箱撞号但身份未绑定：拒绝自动合并，防止邮箱冒充劫持；请用户先密码登录再绑定
+        return {
+          ok: false,
+          status: 409,
+          error: 'email_conflict_link_required',
+          message: '该邮箱已存在中转账号，请先用原账号登录并绑定 GitHub',
+          email,
+        }
+      }
+      const slug = this.allocateSlug(email)
+      const agentSecret = randomBytes(32).toString('hex')
+      const now = Date.now()
+      user = {
+        email,
+        slug,
+        passwordSalt: '',
+        passwordHash: '',
+        agentSecretHash: sha256Hex(agentSecret),
+        hosts: [{
+          hostId: `${slug}/remote1`,
+          deviceName: 'remote1',
+          label: profile?.name || 'GitHub 设备',
+          deviceKey: '',
+          agentSecretHash: sha256Hex(agentSecret),
+          createdAt: now,
+          updatedAt: now,
+          disabled: false,
+        }],
+        agentSecretRotatedAt: now,
+        disabled: false,
+        createdAt: now,
+        updatedAt: now,
+        lastLoginAt: now,
+        lastLoginIp: String(remoteIp || ''),
+      }
+      this.usersByEmail.set(email, user)
+      this.emailByAccountSlug.set(slug, email)
+      this.emailBySlug.set(`${slug}/remote1`, email)
+      this.#ensureTelemetry(slug)
+      created = true
+    }
+
+    if (user.disabled) {
+      return { ok: false, status: 403, error: 'account_disabled', message: '该账号已被管理员禁用' }
+    }
+
+    // 记录/更新 GitHub 绑定（id 不可变，login/name 仅作展示）
+    if (!user.github || user.github.id !== gid) {
+      user.github = {
+        id: gid,
+        login: String(profile?.login || '').slice(0, 64),
+        name: String(profile?.name || '').slice(0, 120),
+        avatarUrl: String(profile?.avatar_url || '').slice(0, 512),
+        linkedAt: Date.now(),
+      }
+      linked = true
+    }
+    this.emailByGithubId.set(bindingKey, user.email)
+    user.lastLoginAt = Date.now()
+    user.lastLoginIp = String(remoteIp || '')
+    user.updatedAt = Date.now()
+    this.#saveAccounts()
+    this.recordEvent(created ? 'user_registered_github' : (linked ? 'github_linked' : 'user_login_github'), {
+      email: user.email,
+      slug: user.slug,
+      githubId: gid,
+      ip: remoteIp,
+    })
+
+    return {
+      ok: true,
+      status: created ? 201 : 200,
+      created,
+      linked,
+      user: {
+        email: user.email,
+        slug: user.slug,
+        hostId: user.slug,
+        agentSecretIssued: false,
+        hasPassword: Boolean(user.passwordHash),
+        needsPasswordSetup: !user.passwordHash,
+        github: { ...user.github },
+        publicUrl: this.buildAssignedUrl(this.#primaryHostId(user), reqOrigin),
+        accountUrl: this.buildAssignedUrl(user.slug, reqOrigin),
+        gatewayUrl: this.publicUrl || reqOrigin || '',
+        primaryHostId: user.slug,
+        hosts: this.listHosts(user.email, reqOrigin),
+      },
+    }
+  }
+
+  /**
+   * GitHub 新用户首次登录后设置本地中转密码（服务端只存 scrypt 哈希）。
+   * 必须携带有效的用户会话，避免被他人抢设密码。
+   */
+  setGithubUserPassword({ email, password, confirmPassword = '', remoteIp = '' }) {
+    const clean = normalizeEmail(email)
+    const user = this.usersByEmail.get(clean)
+    if (!user) return { ok: false, status: 404, error: 'user_not_found', message: '账号不存在' }
+    if (user.passwordHash) {
+      return { ok: false, status: 409, error: 'password_already_set', message: '该账号已有中转密码，请使用找回密码流程' }
+    }
+    if (password !== confirmPassword) {
+      return { ok: false, status: 400, error: 'password_mismatch', message: '两次输入的密码不一致' }
+    }
+    const pwCheck = validateAccountPassword(password)
+    if (!pwCheck.ok) return { ok: false, status: 400, error: pwCheck.error, message: pwCheck.message }
+    const { salt, hash } = hashPassword(password)
+    user.passwordSalt = salt
+    user.passwordHash = hash
+    user.updatedAt = Date.now()
+    this.#saveAccounts()
+    this.recordEvent('github_password_set', { email: clean, slug: user.slug, ip: remoteIp })
+    return { ok: true, status: 200, user: { email: clean, slug: user.slug, hasPassword: true } }
+  }
+
   async resetPassword({
     email: rawEmail,
     code,
@@ -765,6 +993,7 @@ export class HubAccountStore {
     confirmPassword,
     turnstileToken,
     rotateAgentSecret = true,
+    skipTurnstile = false,
     remoteIp = '',
     reqOrigin = '',
   }) {
@@ -772,12 +1001,15 @@ export class HubAccountStore {
     if (!isValidEmail(email)) {
       return { ok: false, status: 400, error: 'invalid_email', message: '请输入有效的电子邮箱地址' }
     }
-    const tsCheck = await verifyTurnstileToken({
-      secret: this.turnstileSecret,
-      token: turnstileToken,
-      remoteIp,
-      verifier: this.turnstileVerifier,
-    })
+    // skipTurnstile 只由服务端 App 专用通道（appKey 校验 + 邮箱验证码）内部传入
+    const tsCheck = skipTurnstile
+      ? { ok: true, bypassed: true }
+      : await verifyTurnstileToken({
+        secret: this.turnstileSecret,
+        token: turnstileToken,
+        remoteIp,
+        verifier: this.turnstileVerifier,
+      })
     if (!tsCheck.ok) {
       return { ok: false, status: 403, error: tsCheck.error, message: tsCheck.message }
     }
@@ -848,7 +1080,13 @@ export class HubAccountStore {
     if (user.disabled) return { ok: false, status: 403, error: 'account_disabled' }
     if (host.disabled) return { ok: false, status: 403, error: 'host_disabled' }
     const incomingHash = sha256Hex(secret)
-    if (!safeEqualStr(host.agentSecretHash || '', incomingHash)) {
+    const matchesCurrent = safeEqualStr(host.agentSecretHash || '', incomingHash)
+    const matchesGracePrev = Boolean(
+      host.prevAgentSecretHash
+      && Date.now() < Number(host.prevAgentSecretExpiresAt || 0)
+      && safeEqualStr(host.prevAgentSecretHash, incomingHash),
+    )
+    if (!matchesCurrent && !matchesGracePrev) {
       return { ok: false, status: 403, error: 'agent_secret_mismatch' }
     }
     return { ok: true, user, host }
@@ -1143,6 +1381,8 @@ export class HubAccountStore {
     const agentSecret = randomBytes(32).toString('hex')
     const now = Date.now()
     host.agentSecretHash = sha256Hex(agentSecret)
+    host.prevAgentSecretHash = ''
+    host.prevAgentSecretExpiresAt = 0
     host.updatedAt = now
     if (host.deviceName === 'remote1') {
       user.agentSecretHash = host.agentSecretHash
@@ -1152,6 +1392,33 @@ export class HubAccountStore {
     this.#saveAccounts()
     this.recordEvent('host_secret_rotated', { email, hostId: key })
     return { ok: true, status: 200, hostId: key, agentSecret }
+  }
+
+  /**
+   * 宿主机已认证通道内自动轮换连接密钥（密钥自托管：无人工介入、平滑 2 分钟宽限窗口零断线）。
+   */
+  rotateHostSecretByHostId(rawHostId, { graceMs = 120_000 } = {}) {
+    const found = this.findHostByHostId(rawHostId)
+    if (!found) return { ok: false, status: 404, error: 'host_not_found' }
+    const { user, host } = found
+    if (user.disabled) return { ok: false, status: 403, error: 'account_disabled' }
+    if (host.disabled) return { ok: false, status: 403, error: 'host_disabled' }
+    const agentSecret = randomBytes(32).toString('hex')
+    const now = Date.now()
+    const cleanGrace = Math.max(0, Math.min(300_000, Number(graceMs) || 0))
+    host.prevAgentSecretHash = cleanGrace > 0 ? (host.agentSecretHash || '') : ''
+    host.prevAgentSecretExpiresAt = cleanGrace > 0 ? now + cleanGrace : 0
+    host.agentSecretHash = sha256Hex(agentSecret)
+    host.secretRotatedAt = now
+    host.updatedAt = now
+    if (host.deviceName === 'remote1') {
+      user.agentSecretHash = host.agentSecretHash
+      user.agentSecretRotatedAt = now
+    }
+    user.updatedAt = now
+    this.#saveAccounts()
+    this.recordEvent('host_secret_auto_rotated', { email: user.email, hostId: host.hostId })
+    return { ok: true, status: 200, hostId: host.hostId, agentSecret, rotatedAt: now }
   }
 
   // ── 流量、设备、IP、在线时长遥测 ─────────────────────────────────────────────
@@ -1339,6 +1606,55 @@ export class HubAccountStore {
     const payload = `user:${exp}:${clean}`
     const sig = createHmac('sha256', this.sessionSecret).update(payload).digest('hex')
     return `${exp}.${Buffer.from(clean, 'utf8').toString('base64url')}.${sig}`
+  }
+
+  /**
+   * 签发账号免密绑定票据（供原生 App 直连账号下设备的 E2EE bind）。
+   * ticket = base64url(payload).base64url(HMAC-SHA256(payload))，payload 含 email/hostId/过期时间/随机 nonce。
+   * 用 sessionSecret 派生独立域密钥，与会话 Cookie 签名隔离；宿主机插件持有同一把派密钥即可验签。
+   */
+  issueAccountTicket({ email, hostId, ttlMs = 10 * 60 * 1000 } = {}) {
+    const clean = normalizeEmail(email)
+    const hid = String(hostId || '').trim().toLowerCase()
+    if (!isValidEmail(clean) || !hid) return null
+    const exp = Date.now() + Math.max(60_000, Number(ttlMs) || 600_000)
+    const nonce = randomBytes(12).toString('base64url')
+    const payload = `${clean}|${hid}|${exp}|${nonce}`
+    const payloadB64 = Buffer.from(payload, 'utf8').toString('base64url')
+    const key = createHmac('sha256', this.accountTicketSecret).update('dsh-account-ticket-v1').digest()
+    const sig = createHmac('sha256', key).update(payloadB64).digest('base64url')
+    return `${payloadB64}.${sig}`
+  }
+
+  /** 校验账号票据签名与归属，返回 {ok,email,hostId}（供服务端自测/管理用）。 */
+  verifyAccountTicket(ticket, expectedHostId = '') {
+    if (typeof ticket !== 'string') return { ok: false, error: 'invalid_ticket' }
+    const parts = ticket.split('.')
+    if (parts.length !== 2) return { ok: false, error: 'invalid_ticket' }
+    const [payloadB64, sig] = parts
+    const key = createHmac('sha256', this.accountTicketSecret).update('dsh-account-ticket-v1').digest()
+    const expected = createHmac('sha256', key).update(payloadB64).digest('base64url')
+    if (!safeEqualStr(sig, expected)) return { ok: false, error: 'bad_signature' }
+    let email = '', hostId = '', exp = 0, nonce = ''
+    try {
+      const payload = Buffer.from(payloadB64, 'base64url').toString('utf8')
+      const bits = payload.split('|')
+      email = normalizeEmail(bits[0] || '')
+      hostId = String(bits[1] || '').trim().toLowerCase()
+      exp = Number(bits[2])
+      nonce = bits[3] || ''
+    } catch {
+      return { ok: false, error: 'invalid_ticket' }
+    }
+    if (!isValidEmail(email) || !hostId || !Number.isFinite(exp) || exp < Date.now() || !nonce) {
+      return { ok: false, error: 'ticket_expired_or_invalid' }
+    }
+    if (expectedHostId && hostId !== String(expectedHostId).trim().toLowerCase()) {
+      return { ok: false, error: 'host_mismatch' }
+    }
+    const user = this.usersByEmail.get(email)
+    if (!user || user.disabled) return { ok: false, error: 'account_disabled' }
+    return { ok: true, email, hostId }
   }
 
   verifyUserCookieToken(token) {

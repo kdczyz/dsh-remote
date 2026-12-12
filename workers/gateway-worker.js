@@ -808,13 +808,7 @@ export default {
       if (!isWorkersDev && labels.length >= 4 && !/^h[0-9a-f]{12,63}$/i.test(labels[0])) {
         return fetch(request)
       }
-      const accept = request.headers.get('accept') || ''
-      if (request.method === 'GET' && accept.includes('text/html')) {
-        return new Response(
-          '<!doctype html><meta charset="utf-8"><title>DSH Gateway</title><body style="font-family:system-ui;background:#0f1115;color:#e5e7eb;display:grid;place-items:center;min-height:100vh;margin:0"><div style="max-width:460px;padding:28px;border:1px solid #2a2d37;border-radius:14px;background:#171921"><h2 style="margin:0 0 8px">DSH 远程中转网关</h2><p style="color:#9ca3af;margin:0;line-height:1.6">请使用 DSH 面板生成的专属域名或二维码访问（形如 <code>https://&lt;hostId&gt;.mibaot.us.ci</code>）。</p></div></body>',
-          { status: 404, headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' } },
-        )
-      }
+      // bot 网关不提供浏览器页面：无 host 只返回 JSON
       return json({ error: 'missing_host', hint: 'use your dedicated host subdomain or /<hostId>/ link' }, 404)
     }
 

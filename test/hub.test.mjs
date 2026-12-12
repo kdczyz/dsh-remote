@@ -5,12 +5,46 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { createGatewayServer, decodeBinFrame, encodeBinFrame, resolveInboundHost as resolveNodeInboundHost } from '../src/gateway-server.mjs'
+import { createGatewayServer as createGatewayServerReal, decodeBinFrame, encodeBinFrame, resolveInboundHost as resolveNodeInboundHost } from '../src/gateway-server.mjs'
 import { createGatewayAgent, isAgentAllowedStrictHttpPath, isAgentAllowedStrictWsPath } from '../src/gateway-agent.mjs'
 import { acceptUpgrade, connectWebSocket, encodeFrame, FrameParser, OPCODE } from '../src/ws.mjs'
 import { HubAccountStore, validateAccountPassword, emailPrefixToSlugBase } from '../src/hub-accounts.mjs'
 import { ClientDeviceIdentity, HostIdentityStore, parsePairingFragment } from '../src/e2ee-identity.mjs'
 import { DshHub, resolveInboundHost } from '../workers/gateway-worker.js'
+
+// bot 网关只保留 App 凭据通道：测试里把“浏览器版账号 API”透明映射到 app-* 版本，
+// 并自动注入统一的 App 凭据，这样历史用例无需逐个改写即可继续验证同一套账号/设备能力。
+const TEST_APP_KEY = '0123456789abcdef0123456789abcdef'
+const BROWSER_TO_APP_API = {
+  '/api/auth/send-code': '/api/auth/app-send-code',
+  '/api/auth/register': '/api/auth/app-register',
+  '/api/auth/login': '/api/auth/app-login',
+  '/api/auth/reset-password': '/api/auth/app-reset-password',
+  '/api/auth/rotate-secret': '/api/auth/app-rotate-secret',
+}
+const realFetch = globalThis.fetch
+function rewriteAppApi(input, init) {
+  const url = typeof input === 'string' ? input : (input && input.url) || String(input)
+  let path = ''
+  try { path = new URL(url, 'http://local.invalid').pathname } catch {}
+  const mapped = BROWSER_TO_APP_API[path]
+  if (!mapped) return [input, init]
+  const rewritten = url.replace(path, mapped)
+  const headers = new Headers(init?.headers || {})
+  if (!headers.has('x-quaybot-app-key')) headers.set('x-quaybot-app-key', TEST_APP_KEY)
+  return [rewritten, { ...(init || {}), headers }]
+}
+globalThis.fetch = (input, init) => {
+  const [u, i] = rewriteAppApi(input, init)
+  return realFetch(u, i)
+}
+function createGatewayServer(opts) {
+  const o = { ...(opts || {}) }
+  const explicitOff = Object.prototype.hasOwnProperty.call(o, 'appLoginKey') && (o.appLoginKey === null || o.appLoginKey === false)
+  if (explicitOff) delete o.appLoginKey
+  else if (!o.appLoginKey) o.appLoginKey = TEST_APP_KEY
+  return createGatewayServerReal(o)
+}
 
 const silentLogger = { info() {}, warn() {}, error() {}, debug() {} }
 
@@ -140,16 +174,17 @@ test('QuayRemote 独立中转服务：账号注册/找回、密码策略(至少9
     assert.equal(echo.status, 200)
     assert.equal((await echo.json()).bodyLen, 2048)
 
-    // 4) 主端口彻底移除管理面板，管理面板仅在独立端口可访问
-    const homeHtml = await (await fetch(`${base}/`, { headers: { accept: 'text/html' } })).text()
-    assert.equal(homeHtml.includes('/admin'), false, 'main portal must not expose /admin link')
+    // 4) 浏览器页面全部移除：主端口与管理端口都不再渲染 HTML
+    const homeRes = await fetch(`${base}/`, { headers: { accept: 'text/html' } })
+    assert.equal(homeRes.status, 404)
+    assert.equal((await homeRes.json()).error, 'missing_host')
     assert.equal((await fetch(`${base}/admin`)).status, 404)
     assert.equal((await fetch(`${base}/api/admin/login`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ password: 'UnitTestAdminPassword99' }),
     })).status, 404)
-    assert.equal((await fetch(`${adminBase}/`, { headers: { accept: 'text/html' } })).status, 200)
+    assert.equal((await fetch(`${adminBase}/`, { headers: { accept: 'text/html' } })).status, 404)
 
     // 4b) 管理面板防暴力破解：单个 IP 连续错误 5 次即封禁该 IP（且持久化）
     for (let attempt = 1; attempt <= 4; attempt += 1) {
@@ -214,7 +249,7 @@ test('QuayRemote 独立中转服务：账号注册/找回、密码策略(至少9
     })
     assert.equal(unbanRes.status, 200)
     assert.equal((await unbanRes.json()).removed, true)
-    assert.equal((await fetch(`${adminBase}/`, { headers: { 'x-real-ip': '198.51.100.77', accept: 'text/html' } })).status, 200)
+    assert.equal((await fetch(`${adminBase}/`, { headers: { 'x-real-ip': '198.51.100.77', accept: 'text/html' } })).status, 404)
 
     // 5) 严格零知识模式：Agent 上报 e2eStrict=true 后，自建枢纽边缘直接 403 拦截明文通道（不转发给 relay）
     agent.stop()
@@ -364,25 +399,12 @@ test('零知识安全加固：无明文 agentSecret 落盘、密钥轮换踢下�
   let agent = null
 
   try {
-    // 1) /auth 页面密码隔离 + CSP frame-ancestors + 受限 postMessage targetOrigin
+    // 1) 浏览器登录页已移除：/auth 不再渲染页面，只返回 JSON 404
     const authRes = await fetch(`${base}/auth`)
-    assert.equal(authRes.status, 200)
-    assert.equal(authRes.headers.get('x-frame-options'), 'DENY')
-    assert.equal(authRes.headers.get('content-security-policy'), "frame-ancestors 'none'")
-    const authHtml = await authRes.text()
-    assert.equal(authHtml.includes("postMessage(payload, '*')"), false)
-    assert.equal(authHtml.includes('连接密码默认同步为账号登录密码'), false)
-
-    // 恶意源嵌入 /auth?embed=1&parentOrigin=https://evil.example 不得下发 targetOrigin
+    assert.equal(authRes.status, 404)
+    assert.equal((await authRes.json()).error, 'missing_host')
     const evilEmbedRes = await fetch(`${base}/auth?embed=1&parentOrigin=https://evil.example`)
-    const evilEmbedHtml = await evilEmbedRes.text()
-    assert.equal(evilEmbedHtml.includes('"targetOrigin":""'), true)
-    assert.equal(evilEmbedRes.headers.get('content-security-policy'), 'frame-ancestors http://127.0.0.1:44691')
-
-    // 白名单源嵌入 /auth?embed=1&parentOrigin=http://127.0.0.1:44691 精准匹配 targetOrigin
-    const okEmbedRes = await fetch(`${base}/auth?embed=1&parentOrigin=http://127.0.0.1:44691`)
-    const okEmbedHtml = await okEmbedRes.text()
-    assert.equal(okEmbedHtml.includes('"targetOrigin":"http://127.0.0.1:44691"'), true)
+    assert.equal(evilEmbedRes.status, 404)
 
     // 2) 注册分配高熵不可枚举随机路径，且 accounts.json 中绝对不含明文 agentSecret
     await fetch(`${base}/api/auth/send-code`, {
@@ -974,16 +996,9 @@ test('多主机账号：登录后设备列表、点击跳转入口、独立通�
     assert.match(cookie, /dsh_hub_user=/)
     assert.doesNotMatch(cookie, /MultiHost12345/)
 
-    // 2) 未登录访问设备页 → 跳转登录；登录后 → 200 且含设备
-    const anonPage = await fetch(`${base}/devices`, { redirect: 'manual' })
-    assert.equal(anonPage.status, 302)
-    assert.equal(anonPage.headers.get('location'), '/auth?next=/devices')
-
-    const page = await fetch(`${base}/devices`, { headers: { cookie } })
-    assert.equal(page.status, 200)
-    const pageHtml = await page.text()
-    assert.match(pageHtml, /我的设备/)
-    assert.match(pageHtml, /multi/)
+    // 2) 浏览器设备页已移除：/devices 不再渲染页面（bot 用 /api/account/hosts JSON）
+    assert.equal((await fetch(`${base}/devices`, { redirect: 'manual' })).status, 404)
+    assert.equal((await fetch(`${base}/devices`, { headers: { cookie } })).status, 404)
 
     // 3) 设备列表 API：初始只有主设备且离线
     const listRes = await fetch(`${base}/api/account/hosts`, { headers: { cookie } })
@@ -1032,8 +1047,7 @@ test('多主机账号：登录后设备列表、点击跳转入口、独立通�
     const second = onlineList.hosts.find((h) => h.hostId === created.host.hostId)
     assert.equal(second.online, true)
     assert.ok(second.agentConns >= 1)
-    const pageAfter = await (await fetch(`${base}/devices`, { headers: { cookie } })).text()
-    assert.match(pageAfter, new RegExp(created.host.hostId))
+    assert.equal((await fetch(`${base}/devices`, { headers: { cookie } })).status, 404)
 
     // 7) 轮换该设备密钥 → 旧密钥被拒绝，新密钥可接入
     const rotateRes = await fetch(`${base}/api/account/hosts/rotate`, {
@@ -1077,18 +1091,6 @@ test('多主机账号：登录后设备列表、点击跳转入口、独立通�
       : [logout.headers.get('set-cookie')]
     assert.match(String(cleared.join(';')), /dsh_hub_user=;/)
 
-    // 10) Electron 桌面端（dsh-app://app）内嵌 /auth 允许 iframe，外部域拒绝
-    const desktopEmbed = await fetch(`${base}/auth?embed=1&theme=dark&parentOrigin=${encodeURIComponent('dsh-app://app')}`)
-    assert.equal(desktopEmbed.status, 200)
-    assert.equal(desktopEmbed.headers.get('x-frame-options'), null)
-    assert.equal(desktopEmbed.headers.get('content-security-policy'), 'frame-ancestors dsh-app://app dsh-app:')
-    const desktopHtml = await desktopEmbed.text()
-    assert.match(desktopHtml, /"targetOrigin":"dsh-app:\/\/app"/)
-
-    const evilEmbed = await fetch(`${base}/auth?embed=1&parentOrigin=${encodeURIComponent('https://evil.example')}`)
-    assert.equal(evilEmbed.status, 200)
-    assert.equal(evilEmbed.headers.get('x-frame-options'), 'DENY')
-    assert.equal(evilEmbed.headers.get('content-security-policy'), "frame-ancestors 'none'")
   } finally {
     try { agentWs?.close(1000, 'test done') } catch {}
     await hub.close()
@@ -1192,7 +1194,7 @@ test('多设备自动登记：同账号多台插件登录自动分配 remote1/re
     assert.equal(macRelogin.user.hosts.length, 2)
     assert.equal(macRelogin.user.hosts.find((h) => h.hostId === 'owner/remote1')?.online, true)
 
-    // 4) 网页改名 + 已登录浏览器访问账号总路径 /owner 自动跳到多设备列表 /devices
+    // 4) bot 改名设备（浏览器跳转页面已移除）
     const renameRes = await fetch(`${base}/api/account/hosts/rename`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', cookie },
@@ -1201,12 +1203,6 @@ test('多设备自动登记：同账号多台插件登录自动分配 remote1/re
     assert.equal(renameRes.status, 200)
     assert.equal((await renameRes.json()).host.label, '书房 MacBook')
 
-    const acctPage = await fetch(`${base}/owner`, {
-      headers: { cookie, accept: 'text/html' },
-      redirect: 'manual',
-    })
-    assert.equal(acctPage.status, 302)
-    assert.equal(acctPage.headers.get('location'), '/devices')
   } finally {
     try { wsLinux?.close(1000, 'test done') } catch {}
     try { wsMac?.close(1000, 'test done') } catch {}
@@ -1335,3 +1331,369 @@ test('高性能传输层：32位字长掩码/分片无损解析、小包 E2EE �
     rmSync(dataDir, { recursive: true, force: true })
   }
 })
+
+test('密钥自托管自动轮换与严格 E2EE 下 dshr_sid 会话 Cookie 透传（阻断解锁死循环）', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-autorot-'))
+  const sentEmails = []
+  let seenCookieOnLocal = ''
+  const localSrv = http.createServer((req, res) => {
+    seenCookieOnLocal = String(req.headers.cookie || '')
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+    res.end('<html><body>DSH_SPA_OK</body></html>')
+  })
+  await new Promise((r) => localSrv.listen(0, '127.0.0.1', r))
+  const localPort = localSrv.address().port
+
+  const hub = createGatewayServer({
+    host: '127.0.0.1',
+    port: 0,
+    adminPort: 0,
+    adminHost: '127.0.0.1',
+    dataDir,
+    publicUrl: 'https://quaybot.cc.cd',
+    requireAccount: true,
+    turnstileSitekey: '0x4TEST_KEY',
+    turnstileSecret: '0x4TEST_SECRET',
+    turnstileVerifier: async () => ({ ok: true }),
+    adminPassword: 'UnitTestAdminPassword99',
+    sendMail: async (mail) => { sentEmails.push(mail) },
+    logger: silentLogger,
+  })
+  const addr = await hub.listen()
+  const base = `http://127.0.0.1:${addr.port}`
+  let agent = null
+  let agent2 = null
+
+  try {
+    await fetch(`${base}/api/auth/send-code`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'selfhost@example.com', purpose: 'register' }),
+    })
+    const regRes = await fetch(`${base}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'selfhost@example.com',
+        code: sentEmails[0].code,
+        password: 'SelfHostPass1234',
+        confirmPassword: 'SelfHostPass1234',
+        turnstileToken: 'ok',
+      }),
+    })
+    const reg = await regRes.json()
+    const initialSecret = reg.user.agentSecret
+    const rotatedEvents = []
+
+    agent = createGatewayAgent({
+      gatewayUrl: base,
+      hostId: 'selfhost/remote1',
+      secret: initialSecret,
+      localPort,
+      e2eStrict: true,
+      onSecretRotated: (ev) => { rotatedEvents.push(ev) },
+      logger: silentLogger,
+    })
+    agent.start()
+    for (let i = 0; i < 40; i += 1) {
+      if (hub.describe().agentConns >= 2) break
+      await new Promise((r) => setTimeout(r, 30))
+    }
+    assert.equal(hub.describe().agentConns, 2)
+
+    // 1) 严格 E2EE 模式下 GET / 必须仅保留 dshr_sid 会话路由 Cookie，同时剥离中转账号与宿主机认证 Cookie
+    const htmlRes = await fetch(`${base}/selfhost/remote1/`, {
+      headers: {
+        accept: 'text/html',
+        cookie: 'dsh_hub_user=secret-hub-cookie; dshr_sid=sid_abc1234567890abcdef; dsh-auth-local=must-strip',
+      },
+    })
+    assert.equal(htmlRes.status, 200)
+    assert.match(await htmlRes.text(), /DSH_SPA_OK/)
+    assert.equal(seenCookieOnLocal, 'dshr_sid=sid_abc1234567890abcdef')
+
+    // 2) 通道内平滑自动轮换密钥（密钥自托管，零断线）
+    const rot = await agent.rotateSecretNow()
+    assert.equal(rot.ok, true)
+    assert.ok(rot.secret && rot.secret !== initialSecret)
+    assert.equal(agent.getSecret(), rot.secret)
+    assert.equal(rotatedEvents.length, 1)
+    assert.equal(rotatedEvents[0].secret, rot.secret)
+
+    // 3) 用轮换后的新密钥重启新 Agent 可以直接连上中转
+    agent.stop()
+    await new Promise((r) => setTimeout(r, 100))
+    agent2 = createGatewayAgent({
+      gatewayUrl: base,
+      hostId: 'selfhost/remote1',
+      secret: rot.secret,
+      localPort,
+      e2eStrict: true,
+      logger: silentLogger,
+    })
+    agent2.start()
+    for (let i = 0; i < 40; i += 1) {
+      if (hub.describe().agentConns >= 2) break
+      await new Promise((r) => setTimeout(r, 30))
+    }
+    assert.equal(hub.describe().agentConns, 2)
+  } finally {
+    try { agent?.stop() } catch {}
+    try { agent2?.stop() } catch {}
+    await hub.close()
+    await new Promise((r) => localSrv.close(r))
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('原生 App 登录通道：app-check 开关、绕过 Turnstile、错误凭据/限速/会话 Cookie、网页登录不受影响', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-applogin-'))
+  const sentEmails = []
+  const APP_KEY = 'test-app-key-0123456789abcdef'
+  const hub = createGatewayServer({
+    host: '127.0.0.1', port: 0, adminPort: 0, dataDir,
+    publicUrl: 'https://quaybot.cc.cd',
+    turnstileSitekey: '0xTEST', turnstileSecret: '0xTEST',
+    turnstileVerifier: async ({ token }) => (token === 'browser-token'
+      ? { ok: true }
+      : { ok: false, error: 'turnstile_failed', message: '人机验证失败' }),
+    appLoginKey: APP_KEY,
+    appLoginMaxFailures: 3,
+    adminPassword: 'TestAdminPass99',
+    sendMail: async (mail) => { sentEmails.push(mail) },
+    logger: silentLogger,
+  })
+  const addr = await hub.listen()
+  const base = `http://127.0.0.1:${addr.port}`
+  try {
+    // 1) app-check 反映开关状态（需带正确 appKey 才回显 enabled）
+    const check = await fetch(`${base}/api/auth/app-check`, { headers: { 'x-quaybot-app-key': APP_KEY } })
+    assert.equal(check.status, 200)
+    assert.deepEqual(await check.json(), { ok: true, enabled: true })
+
+    // 2) 用 App 凭据通道注册账号（无浏览器页面）
+    await fetch(`${base}/api/auth/app-send-code`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-quaybot-app-key': APP_KEY },
+      body: JSON.stringify({ email: 'appuser@example.com', purpose: 'register' }),
+    })
+    const reg = await fetch(`${base}/api/auth/app-register`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-quaybot-app-key': APP_KEY },
+      body: JSON.stringify({
+        email: 'appuser@example.com', code: sentEmails[0].code,
+        password: 'AppPass12345', confirmPassword: 'AppPass12345',
+      }),
+    })
+    assert.equal(reg.status, 201)
+
+    // 3) App 登录：无需 turnstileToken，且带正确 appKey 成功并下发会话 Cookie
+    const ok = await fetch(`${base}/api/auth/app-login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-quaybot-app-key': APP_KEY },
+      body: JSON.stringify({ email: 'APPUSER@example.com', password: 'AppPass12345' }),
+    })
+    assert.equal(ok.status, 200)
+    const okData = await ok.json()
+    assert.equal(okData.ok, true)
+    assert.equal(okData.user.email, 'appuser@example.com')
+    assert.ok(Array.isArray(okData.user.hosts))
+    const setCookie = ok.headers.get('set-cookie') || ''
+    assert.match(setCookie, /dsh_hub_user=/)
+    assert.match(setCookie, /HttpOnly/)
+
+    // 4) 会话 Cookie 可直接访问设备列表
+    const cookie = setCookie.split(';')[0]
+    const hosts = await fetch(`${base}/api/account/hosts`, { headers: { cookie } })
+    assert.equal(hosts.status, 200)
+
+    // 5) 错误 appKey 被拒
+    const badKey = await fetch(`${base}/api/auth/app-login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-quaybot-app-key': 'wrong-key' },
+      body: JSON.stringify({ email: 'appuser@example.com', password: 'AppPass12345' }),
+    })
+    assert.equal(badKey.status, 401)
+    assert.equal((await badKey.json()).error, 'invalid_app_key')
+
+    // 6) 错误密码累计到阈值后锁定（限速替代人机验证）
+    for (let i = 0; i < 3; i++) {
+      const bad = await fetch(`${base}/api/auth/app-login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-quaybot-app-key': APP_KEY },
+        body: JSON.stringify({ email: 'appuser@example.com', password: 'WrongPass999' }),
+      })
+      assert.equal(bad.status, 401)
+    }
+    const locked = await fetch(`${base}/api/auth/app-login`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-quaybot-app-key': APP_KEY },
+      body: JSON.stringify({ email: 'appuser@example.com', password: 'AppPass12345' }),
+    })
+    assert.equal(locked.status, 429)
+    assert.equal((await locked.json()).error, 'too_many_attempts')
+
+  } finally {
+    await hub.close()
+  }
+})
+
+test('未配置 DSH_APP_LOGIN_KEY 时 App 登录通道关闭', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-applogin-off-'))
+  const hub = createGatewayServer({ host: '127.0.0.1', port: 0, adminPort: 0, dataDir, appLoginKey: null, logger: silentLogger })
+  const addr = await hub.listen()
+  const base = `http://127.0.0.1:${addr.port}`
+  try {
+    const check = await fetch(`${base}/api/auth/app-check`)
+    assert.equal((await check.json()).enabled, false)
+    const login = await fetch(`${base}/api/auth/app-login`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-quaybot-app-key': 'anything' },
+      body: JSON.stringify({ email: 'x@example.com', password: 'Whatever123' }),
+    })
+    assert.equal(login.status, 404)
+    assert.equal((await login.json()).error, 'app_login_disabled')
+  } finally {
+    await hub.close()
+  }
+})
+
+test('账号免密绑定票据：签发/验签/归属校验/过期，以及仅账号名下设备可签票', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-ticket-'))
+  const sentEmails = []
+  const TICKET_SECRET = 'shared-ticket-secret-for-host-and-hub'
+  const hub = createGatewayServer({
+    host: '127.0.0.1', port: 0, adminPort: 0, dataDir,
+    publicUrl: 'https://quaybot.cc.cd',
+    accountTicketSecret: TICKET_SECRET,
+    adminPassword: 'TestAdminPass99',
+    sendMail: async (mail) => { sentEmails.push(mail) },
+    logger: silentLogger,
+  })
+  const addr = await hub.listen()
+  const base = `http://127.0.0.1:${addr.port}`
+  try {
+    // 注册账号（无 turnstile 配置时跳过验证）
+    await fetch(`${base}/api/auth/send-code`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'ticket@example.com', purpose: 'register' }),
+    })
+    const reg = await fetch(`${base}/api/auth/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'ticket@example.com', code: sentEmails[0].code,
+        password: 'TicketPass123', confirmPassword: 'TicketPass123',
+      }),
+    })
+    assert.equal(reg.status, 201)
+    const cookie = (reg.headers.get('set-cookie') || '').split(';')[0]
+    assert.match(cookie, /dsh_hub_user=/)
+
+    // 无会话不能签票
+    const anon = await fetch(`${base}/api/auth/app-ticket?hostId=ticket/remote1`)
+    assert.equal(anon.status, 401)
+
+    // 注册时已建 remote1，可为其签票
+    const t = await fetch(`${base}/api/auth/app-ticket?hostId=ticket/remote1`, { headers: { cookie } })
+    assert.equal(t.status, 200)
+    const td = await t.json()
+    assert.equal(td.ok, true)
+    assert.equal(td.hostId, 'ticket/remote1')
+    assert.ok(typeof td.ticket === 'string' && td.ticket.includes('.'))
+    assert.equal(td.expiresInSec, 600)
+
+    // 不属于本账号的 hostId 拒绝签票
+    const foreign = await fetch(`${base}/api/auth/app-ticket?hostId=someone/remote1`, { headers: { cookie } })
+    assert.equal(foreign.status, 403)
+    assert.equal((await foreign.json()).error, 'host_not_owned')
+
+    // 票据可用同一把密钥验签，且 hostId 匹配
+    const { HubAccountStore } = await import('../src/hub-accounts.mjs')
+    const verifier = new HubAccountStore({ dataDir, accountTicketSecret: TICKET_SECRET })
+    const v = verifier.verifyAccountTicket(td.ticket, 'ticket/remote1')
+    assert.equal(v.ok, true)
+    assert.equal(v.email, 'ticket@example.com')
+    assert.equal(v.hostId, 'ticket/remote1')
+    // 错 hostId / 篡改签名 都被拒
+    assert.equal(verifier.verifyAccountTicket(td.ticket, 'ticket/remote2').error, 'host_mismatch')
+    const tampered = td.ticket.slice(0, -2) + (td.ticket.endsWith('aa') ? 'bb' : 'aa')
+    assert.equal(verifier.verifyAccountTicket(tampered).ok, false)
+  } finally {
+    await hub.close()
+  }
+})
+
+test('App 原生账号管理：发验证码/注册/找回（绕过 Turnstile）+ 错误 appKey 拒绝', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-appacct-'))
+  const sentEmails = []
+  const APP_KEY = 'app-account-key-0123456789'
+  const hub = createGatewayServer({
+    host: '127.0.0.1', port: 0, adminPort: 0, dataDir,
+    publicUrl: 'https://quaybot.cc.cd',
+    turnstileSecret: '0xTEST',
+    turnstileVerifier: async () => ({ ok: false, error: 'turnstile_failed', message: '机验失败' }),
+    appLoginKey: APP_KEY,
+    adminPassword: 'TestAdminPass99',
+    sendMail: async (mail) => { sentEmails.push(mail) },
+    logger: silentLogger,
+  })
+  const addr = await hub.listen()
+  const base = `http://127.0.0.1:${addr.port}`
+  const H = { 'content-type': 'application/json', 'x-quaybot-app-key': APP_KEY }
+  try {
+    // 错误 appKey 全拒
+    const bad = await fetch(`${base}/api/auth/app-send-code`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-quaybot-app-key': 'wrong' },
+      body: JSON.stringify({ email: 'a@example.com', purpose: 'register' }),
+    })
+    assert.equal(bad.status, 401)
+    assert.equal((await bad.json()).error, 'invalid_app_key')
+
+    // 发注册验证码
+    const sc = await fetch(`${base}/api/auth/app-send-code`, {
+      method: 'POST', headers: H, body: JSON.stringify({ email: 'newapp@example.com', purpose: 'register' }),
+    })
+    assert.equal(sc.status, 200)
+    const regCode = sentEmails[0].code
+
+    // 注册：App 通道绕过 Turnstile（网页注册会被机验拦）
+    const reg = await fetch(`${base}/api/auth/app-register`, {
+      method: 'POST', headers: H,
+      body: JSON.stringify({ email: 'newapp@example.com', code: regCode, password: 'NewAppPass123', confirmPassword: 'NewAppPass123' }),
+    })
+    assert.equal(reg.status, 201)
+    const regData = await reg.json()
+    assert.equal(regData.ok, true)
+    assert.equal(regData.user.email, 'newapp@example.com')
+    assert.match(reg.headers.get('set-cookie') || '', /dsh_hub_user=/)
+
+    // 浏览器注册接口已移除：/api/auth/register 不再存在
+    assert.equal((await realFetch(`${base}/api/auth/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'web@example.com' }),
+    })).status, 404)
+
+    // 找回密码：发 reset 验证码 → 重置
+    const sc2 = await fetch(`${base}/api/auth/app-send-code`, {
+      method: 'POST', headers: H, body: JSON.stringify({ email: 'newapp@example.com', purpose: 'reset' }),
+    })
+    assert.equal(sc2.status, 200)
+    const resetCode = sentEmails[1].code
+    const reset = await fetch(`${base}/api/auth/app-reset-password`, {
+      method: 'POST', headers: H,
+      body: JSON.stringify({ email: 'newapp@example.com', code: resetCode, password: 'ResetAppPass456', confirmPassword: 'ResetAppPass456' }),
+    })
+    assert.equal(reset.status, 200)
+    assert.equal((await reset.json()).ok, true)
+
+    // 用新密码登录成功，旧密码失败
+    const loginNew = await fetch(`${base}/api/auth/app-login`, {
+      method: 'POST', headers: H, body: JSON.stringify({ email: 'newapp@example.com', password: 'ResetAppPass456' }),
+    })
+    assert.equal(loginNew.status, 200)
+    const loginOld = await fetch(`${base}/api/auth/app-login`, {
+      method: 'POST', headers: H, body: JSON.stringify({ email: 'newapp@example.com', password: 'NewAppPass123' }),
+    })
+    assert.equal(loginOld.status, 401)
+  } finally {
+    await hub.close()
+  }
+})
+
