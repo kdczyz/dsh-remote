@@ -1,5 +1,5 @@
 [Unit]
-Description=QuayRemote Self-Hosted Gateway Hub
+Description=dsh-remote Self-Hosted Gateway Hub (bot-only)
 After=network-online.target
 Wants=network-online.target
 
@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 Environment=NODE_ENV=production
 EnvironmentFile=/home/ubuntu/.dsh-gateway-hub/hub.env
-ExecStart=/usr/bin/node /path/to/quayremote/src/gateway-server.mjs
+ExecStart=/usr/bin/node /path/to/dsh-remote/src/gateway-server.mjs
 Restart=always
 RestartSec=2
 StandardOutput=append:/home/ubuntu/.dsh-gateway-hub/logs/hub.log

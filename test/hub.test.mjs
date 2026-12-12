@@ -82,14 +82,14 @@ async function startFakeRelay() {
   }
 }
 
-test('QuayRemote 独立中转服务：账号注册/找回、密码策略(至少9位+字母数字)、Turnstile、双泳道转发与管理面板', async () => {
+test('dsh-remote 独立中转服务：账号注册/找回、密码策略(至少9位+字母数字)、Turnstile、双泳道转发与管理面板', async () => {
   assert.equal(validateAccountPassword('abc12345').ok, false)
   assert.equal(validateAccountPassword('abc123456').ok, true)
   assert.equal(validateAccountPassword('abcdefghi').ok, false)
   assert.equal(validateAccountPassword('123456789').ok, false)
   assert.equal(emailPrefixToSlugBase('Alice@example.com'), 'alice')
 
-  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-test-'))
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-remote-test-'))
   const relay = await startFakeRelay()
   const sentEmails = []
   const hub = createGatewayServer({
@@ -371,7 +371,7 @@ test('Cloudflare Workers resolveInboundHost 与 DshHub 双泳道/严格零知识
 
 
 test('零知识安全加固：无明文 agentSecret 落盘、密钥轮换踢下线、密码隔离与 CSP/postMessage/CORS/可信反代校验', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-sec-'))
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-remote-sec-'))
   const sentEmails = []
   const relay = await startFakeRelay()
   const hub = createGatewayServer({
@@ -432,7 +432,7 @@ test('零知识安全加固：无明文 agentSecret 落盘、密钥轮换踢下�
     assert.ok(diskAccounts.users[0].agentSecretHash)
 
     // 3) 兼容清洗旧版遗留明文 agentSecret：写入旧格式再重载应自动清除磁盘明文
-    const legacyDir = mkdtempSync(join(tmpdir(), 'quayremote-legacy-'))
+    const legacyDir = mkdtempSync(join(tmpdir(), 'dsh-remote-legacy-'))
     try {
       writeFileSync(join(legacyDir, 'accounts.json'), JSON.stringify({
         version: 1,
@@ -686,7 +686,7 @@ test('恶意中转服务器攻击模拟：绕过服务端拦截直接向 Agent �
 })
 
 test('端到端双向公钥认证与 AES-256-GCM 穿透盲中转：防中转窃听、防冒充宿主机(MITM)、防未授权登录、防重放与设备吊销', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-e2ee-'))
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-remote-e2ee-'))
   const hostIdDir = mkdtempSync(join(tmpdir(), 'dsh-host-id-'))
   const sentEmails = []
 
@@ -943,7 +943,7 @@ test('端到端双向公钥认证与 AES-256-GCM 穿透盲中转：防中转窃�
 })
 
 test('多主机账号：登录后设备列表、点击跳转入口、独立通道密钥与吊销', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-hosts-'))
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-remote-hosts-'))
   const sentEmails = []
   const hub = createGatewayServer({
     host: '127.0.0.1',
@@ -1099,7 +1099,7 @@ test('多主机账号：登录后设备列表、点击跳转入口、独立通�
 })
 
 test('多设备自动登记：同账号多台插件登录自动分配 remote1/remote2 互不顶号，同机重登复用，网页访问总路径跳设备列表', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-enroll-'))
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-remote-enroll-'))
   const sentEmails = []
   const hub = createGatewayServer({
     host: '127.0.0.1',
@@ -1229,7 +1229,7 @@ test('高性能传输层：32位字长掩码/分片无损解析、小包 E2EE �
   }
 
   // 2) 验证双泳道并行传输（大响应流式 x-accel-buffering: no + 小包 /__dsh/e2e 低延迟）与僵尸连接回收
-  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-perf-'))
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-remote-perf-'))
   const bigBody = Buffer.alloc(1024 * 1024, 0x5a)
   const localSrv = http.createServer((req, res) => {
     if (req.url === '/big') {
@@ -1333,7 +1333,7 @@ test('高性能传输层：32位字长掩码/分片无损解析、小包 E2EE �
 })
 
 test('密钥自托管自动轮换与严格 E2EE 下 dshr_sid 会话 Cookie 透传（阻断解锁死循环）', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-autorot-'))
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-remote-autorot-'))
   const sentEmails = []
   let seenCookieOnLocal = ''
   const localSrv = http.createServer((req, res) => {
@@ -1447,7 +1447,7 @@ test('密钥自托管自动轮换与严格 E2EE 下 dshr_sid 会话 Cookie 透�
 })
 
 test('原生 App 登录通道：app-check 开关、绕过 Turnstile、错误凭据/限速/会话 Cookie、网页登录不受影响', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-applogin-'))
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-remote-applogin-'))
   const sentEmails = []
   const APP_KEY = 'test-app-key-0123456789abcdef'
   const hub = createGatewayServer({
@@ -1537,7 +1537,7 @@ test('原生 App 登录通道：app-check 开关、绕过 Turnstile、错误凭�
 })
 
 test('未配置 DSH_APP_LOGIN_KEY 时 App 登录通道关闭', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-applogin-off-'))
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-remote-applogin-off-'))
   const hub = createGatewayServer({ host: '127.0.0.1', port: 0, adminPort: 0, dataDir, appLoginKey: null, logger: silentLogger })
   const addr = await hub.listen()
   const base = `http://127.0.0.1:${addr.port}`
@@ -1556,7 +1556,7 @@ test('未配置 DSH_APP_LOGIN_KEY 时 App 登录通道关闭', async () => {
 })
 
 test('账号免密绑定票据：签发/验签/归属校验/过期，以及仅账号名下设备可签票', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-ticket-'))
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-remote-ticket-'))
   const sentEmails = []
   const TICKET_SECRET = 'shared-ticket-secret-for-host-and-hub'
   const hub = createGatewayServer({
@@ -1621,7 +1621,7 @@ test('账号免密绑定票据：签发/验签/归属校验/过期，以及仅�
 })
 
 test('App 原生账号管理：发验证码/注册/找回（绕过 Turnstile）+ 错误 appKey 拒绝', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-appacct-'))
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-remote-appacct-'))
   const sentEmails = []
   const APP_KEY = 'app-account-key-0123456789'
   const hub = createGatewayServer({

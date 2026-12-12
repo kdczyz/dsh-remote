@@ -1,7 +1,7 @@
 {
-  "name": "quayremote",
+  "name": "dsh-remote",
   "version": "1.1.0",
-  "description": "DSH 自建直连中转网关服务器（零依赖 Node.js 实现，支持邮箱注册/找回、Turnstile 人机验证、多主机设备页、双泳道二进制转发与管理面板）",
+  "description": "DSH 面向 bot 客户端的零知识直连中转网关（零依赖 Node.js，App 凭据通道 + 纯盲中转 + E2EE v3 端到端加密）",
   "type": "module",
   "main": "src/gateway-server.mjs",
   "engines": {

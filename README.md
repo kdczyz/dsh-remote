@@ -1,4 +1,4 @@
-# QuayRemote — 面向 bot 客户端的零知识直连中转网关
+# dsh-remote — 面向 bot 客户端的零知识直连中转网关
 
 ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933?logo=node.js&logoColor=white)
 ![零依赖](https://img.shields.io/badge/dependencies-0-brightgreen)
@@ -35,11 +35,11 @@
 
 ## 1. 它解决什么问题
 
-家里 / 公司内网的机器跑着 DSH，没有公网 IP，也不想开端口。QuayRemote 在中间放一台有域名的公网小服务器，只做**搬运**，不做**解密**：
+家里 / 公司内网的机器跑着 DSH，没有公网 IP，也不想开端口。dsh-remote 在中间放一台有域名的公网小服务器，只做**搬运**，不做**解密**：
 
 ```text
 ┌──────────────────┐   TLS 1.2/1.3   ┌───────────────────┐   WSS 出站   ┌─────────────────────┐
-│  bot 客户端       │ ──────────────▶ │  QuayRemote 网关   │ ◀────────── │ 宿主机 Agent         │
+│  bot 客户端       │ ──────────────▶ │  dsh-remote 网关   │ ◀────────── │ 宿主机 Agent         │
 │ (public-bot /     │ ◀────────────── │  （盲转发，不解密） │ ──────────▶ │ （本地白名单防火墙）  │
 │  dsh-bot)         │  AES-256-GCM    └───────────────────┘  rt / bulk   └──────────┬──────────┘
 └──────────────────┘                                                             │ 127.0.0.1
@@ -52,7 +52,7 @@
 | 角色 | 持有 | 中转服务器是否知道 |
 | --- | --- | --- |
 | bot 客户端 | 设备 Ed25519 私钥、宿主机公钥指纹、App 凭据、DSH 解锁凭据 | 不知道 |
-| QuayRemote 网关 | 账号 scrypt 哈希、每台设备 agentSecret 的 SHA-256、设备清单、路由与流量统计 | —— |
+| dsh-remote 网关 | 账号 scrypt 哈希、每台设备 agentSecret 的 SHA-256、设备清单、路由与流量统计 | —— |
 | 宿主机 Agent | 宿主机 Ed25519 私钥、授权设备公钥白名单 | 不知道 |
 
 ---
@@ -314,7 +314,7 @@ npm start
 ## 12. 目录结构
 
 ```text
-quayremote/
+dsh-remote/
 ├── src/
 │   ├── gateway-server.mjs     # 中转枢纽：HTTP/SSE/WS 盲转发、双泳道、App 账号 API、管理 JSON 接口、可信反代、CORS
 │   ├── hub-accounts.mjs       # 注册/登录/找回、密码策略、scrypt、agentSecret 哈希与轮换、遥测
@@ -326,8 +326,8 @@ quayremote/
 │   ├── gateway-worker.js      # Cloudflare Workers + Durable Objects 对等实现（通道 1）
 │   └── wrangler.toml.example
 ├── deploy/
-│   ├── nginx-quayremote.conf.example  # HTTPS + WebSocket 反代
-│   └── quayremote.service.example     # systemd 用户常驻服务
+│   ├── nginx-dsh-remote.conf.example  # HTTPS + WebSocket 反代
+│   └── dsh-remote.service.example     # systemd 用户常驻服务
 ├── test/hub.test.mjs          # 端到端测试（含恶意中转攻击模拟）
 ├── .env.example               # 环境变量模板
 └── package.json
@@ -348,13 +348,13 @@ npm test
 ## 14. 部署
 
 ```bash
-sudo cp deploy/nginx-quayremote.conf.example /etc/nginx/conf.d/quayremote.conf
+sudo cp deploy/nginx-dsh-remote.conf.example /etc/nginx/conf.d/dsh-remote.conf
 # 填证书路径与域名后
 sudo nginx -t && sudo systemctl reload nginx
 
 mkdir -p ~/.config/systemd/user
-cp deploy/quayremote.service.example ~/.config/systemd/user/quayremote.service
-systemctl --user daemon-reload && systemctl --user enable --now quayremote
+cp deploy/dsh-remote.service.example ~/.config/systemd/user/dsh-remote.service
+systemctl --user daemon-reload && systemctl --user enable --now dsh-remote
 ```
 
 ---

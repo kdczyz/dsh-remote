@@ -3,7 +3,7 @@ map $http_upgrade $dsh_hub_conn_upgrade {
     ""      "";
 }
 
-upstream quayremote_hub {
+upstream dsh_remote_hub {
     server 127.0.0.1:44692 max_fails=0;
     keepalive 64;
     keepalive_requests 10000;
@@ -29,7 +29,7 @@ server {
     client_max_body_size 100m;
 
     location / {
-        proxy_pass http://quayremote_hub;
+        proxy_pass http://dsh_remote_hub;
         proxy_http_version 1.1;
 
         # WebSocket 全双工透传（HTTP 走 keepalive 复用，WS 走 upgrade）
