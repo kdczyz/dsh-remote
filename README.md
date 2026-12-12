@@ -116,7 +116,7 @@ quaybot.cc.cd 生产环境复核：
 
 | 探测项 | 结果 |
 | --- | --- |
-| 任何页面路径（`/`、`/auth`、`/devices`、`/admin` 等） | `404 JSON`，无 HTML |
+| 业务端口页面路径（`/`、`/auth`、`/devices` 等） | `404 JSON`，无 HTML；管理面板仅在独立端口开放 |
 | 网页版账号接口（`send-code` / `register` / `login` 等） | `404`，仅保留 app-* 通道 |
 | bot 凭据通道 `/api/auth/app-check`（带 key） | `200 {"ok":true,"enabled":true}` |
 | E2EE 探活 `/<slug>/remoteN/__dsh/health` | `200` |
@@ -236,7 +236,7 @@ npm test   # 含恶意中转攻击模拟、E2EE 穿透盲中转
 
 ## 8. 管理接口（`/api/admin/*`，独立端口）
 
-独立端口（默认 `127.0.0.1:44693`）与 443 业务入口隔离，仅 JSON，**无 HTML 页面**。管理员密码 + 连续失败封 IP。
+独立端口（默认 `127.0.0.1:44693`）与 443 业务入口隔离。该端口提供**管理面板 HTML**（`/admin`）与 **JSON 接口**（`/api/admin/*`），管理员密码 + 连续失败封 IP。主服务端口仍拒绝 `/admin` 与 `/api/admin/*`（返回 404）。
 
 **能看到**：注册用户数、在线主机数、上行/下行/总流量、请求数、主机与客户端 IP、在线时长、账号启停、强制踢下线、IP 封禁管理。
 
@@ -305,7 +305,7 @@ npm start
 | `POST /<账号>/remoteN/__dsh/v3/pair\|challenge\|bind` | 设备配对与绑定 |
 | `GET /<账号>/remoteN/__dsh/health` | 宿主机在线探活 |
 
-**已移除**：`/`、`/auth`、`/login`、`/register`、`/reset`、`/devices`、`/account`、`/auth/github/callback`、`/api/auth/send-code|register|login|reset-password|rotate-secret`、GitHub OAuth 系列、管理面板 HTML、`/api/auth/github/*`。
+**已移除**：`/`、`/auth`、`/login`、`/register`、`/reset`、`/devices`、`/account`、`/auth/github/callback`、`/api/auth/send-code|register|login|reset-password|rotate-secret`、GitHub OAuth 系列、`/api/auth/github/*`。管理面板 HTML 保留在独立管理端口。
 
 > `/botmode/api/*` 与 `/api/remote.mux` 不是网关自身路由——它们经网关盲转发到宿主机上的 DSH 插件 / Agent，由后者实现。
 
