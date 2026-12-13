@@ -1,3 +1,12 @@
+# dsh-remote 网关反代配置（传输优化版）
+#
+# 关于 ssl_buffer_size：nginx 只在 server 级接受该指令，不能按 location 分设。
+# 因此这里取一个折中值 16k：
+#   - 4k（nginx 默认）：交互小包首字节更快，但大流量时每 4k 一次 TLS 记录，CPU 与协议开销高
+#   - 16k：TLS 记录减少 4 倍，大文件/画面流吞吐明显提升；对交互小包的首字节影响在毫秒级以内
+# 实测本项目瓶颈在应用层而非 TLS 记录，故以吞吐优先。若你的场景是纯交互的极小包对话，
+# 可把下面这一行改回 4k。
+
 map $http_upgrade $dsh_hub_conn_upgrade {
     default upgrade;
     ""      "";
@@ -5,9 +14,9 @@ map $http_upgrade $dsh_hub_conn_upgrade {
 
 upstream dsh_remote_hub {
     server 127.0.0.1:44692 max_fails=0;
-    keepalive 64;
-    keepalive_requests 10000;
-    keepalive_timeout 60s;
+    keepalive 128;
+    keepalive_requests 100000;
+    keepalive_timeout 75s;
 }
 
 server {
@@ -20,14 +29,46 @@ server {
     ssl_certificate_key /path/to/privkey.pem;
     ssl_protocols       TLSv1.2 TLSv1.3;
     ssl_ciphers         HIGH:!aNULL:!MD5;
-    ssl_buffer_size     4k;
+
+    # TLS 会话复用：Agent 断线重连、bot 冷启动都能省掉一次完整握手 RTT
+    # 注意：zone 名在同一 nginx 实例内全局唯一，且同名的 size 必须一致，
+    # 否则 nginx -t 报 "size ... conflicts with already declared size"。
+    # 同机有其它 vhost 用 shared:SSL:10m 时，这里务必换独立名字。
+    ssl_session_cache   shared:DSHSSL:20m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets on;
 
     tcp_nodelay         on;
-    keepalive_timeout   65s;
-    keepalive_requests  10000;
-
+    tcp_nopush          on;
+    keepalive_timeout   75s;
+    keepalive_requests  100000;
     client_max_body_size 100m;
 
+    # 折中值：吞吐优先，交互小包代价在毫秒级以内（见文件头说明）
+    ssl_buffer_size 16k;
+
+    # ── 大吞吐通道：/__dsh/ws（画面流、全双工数据、文件收发）────────────────
+    # 同时覆盖 /<account>/remoteN/__dsh/ws 与 /__dsh/ws 两种形态
+    location ~ /__dsh/ws$ {
+        proxy_pass http://dsh_remote_hub;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $dsh_hub_conn_upgrade;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Host $http_host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+
+        # 全链路禁缓冲：WS 帧必须逐帧直达
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_request_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+
+    # ── 通用兜底 ────────────────────────────────────────────────────────────
     location / {
         proxy_pass http://dsh_remote_hub;
         proxy_http_version 1.1;

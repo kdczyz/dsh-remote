@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node src/gateway-server.mjs",
-    "test": "node --test test/hub.test.mjs"
+    "test": "node --test test/hub.test.mjs",
+    "bench": "node bench/relay-bench.mjs"
   }
 }

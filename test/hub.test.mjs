@@ -1886,3 +1886,279 @@ test('插件 GitHub 登录回调：purpose=bind 授权后 302 回跳带票据，
     rmSync(dataDir, { recursive: true, force: true })
   }
 })
+
+test('v1 Agent 兼容：大 HTTP 上传保留完整请求体，不误走 v2 流式空 body 路径', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-remote-v1-upload-'))
+  const hub = createGatewayServer({
+    host: '127.0.0.1', port: 0, adminPort: null, dataDir,
+    publicUrl: 'https://quaybot.cc.cd', requireAccount: false,
+    logger: silentLogger,
+  })
+  const addr = await hub.listen()
+  const base = `http://127.0.0.1:${addr.port}`
+  const received = []
+  const legacyRequests = new Map()
+  let agentWs = null
+  try {
+    agentWs = await connectWebSocket(`${base.replace('http:', 'ws:')}/agent/legacy`, {
+      headers: {
+        'X-Agent-Secret': 'legacy-agent-secret-0123456789',
+        'X-Agent-Proto': '1',
+        'X-Agent-Lane': 'default',
+      },
+    })
+    agentWs.on('message', (payload, isText) => {
+      if (!isText) return
+      let msg
+      try { msg = JSON.parse(payload.toString('utf8')) } catch { return }
+      if (!msg.id) return
+      if (msg.type === 'req') {
+        const body = msg.bodyB64 ? Buffer.from(msg.bodyB64, 'base64') : Buffer.alloc(0)
+        received.push(body)
+        const reply = Buffer.from(JSON.stringify({ bytes: body.length }))
+        agentWs.sendText(JSON.stringify({ type: 'res', id: msg.id, status: 200, headers: { 'content-type': 'application/json' }, bodyB64: reply.toString('base64') }))
+      } else if (msg.type === 'req-start') {
+        legacyRequests.set(msg.id, { headers: msg.headers, chunks: [] })
+      } else if (msg.type === 'req-chunk') {
+        const request = legacyRequests.get(msg.id)
+        if (request) request.chunks.push(Buffer.from(msg.dataB64 || '', 'base64'))
+      } else if (msg.type === 'req-end') {
+        const request = legacyRequests.get(msg.id)
+        if (!request) return
+        legacyRequests.delete(msg.id)
+        const body = Buffer.concat(request.chunks)
+        received.push(body)
+        const reply = Buffer.from(JSON.stringify({ bytes: body.length }))
+        agentWs.sendText(JSON.stringify({ type: 'res', id: msg.id, status: 200, headers: { 'content-type': 'application/json' }, bodyB64: reply.toString('base64') }))
+      }
+    })
+
+    const body = Buffer.alloc(512 * 1024 + 37)
+    for (let i = 0; i < body.length; i += 1) body[i] = (i * 29 + 7) & 0xff
+    const response = await fetch(`${base}/legacy/upload`, { method: 'POST', body })
+    assert.equal(response.status, 200)
+    assert.deepEqual(await response.json(), { bytes: body.length })
+    assert.equal(received.length, 1)
+    assert.equal(received[0].length, body.length, 'v1 body 长度完整')
+    assert.equal(Buffer.compare(received[0], body), 0, 'v1 body 逐字节一致')
+  } finally {
+    try { agentWs?.close(1000) } catch {}
+    await hub.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('上传背压：Agent 暂停归还信用时限制在窗口内，恢复信用后完整收尾', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-remote-upload-credit-'))
+  const hub = createGatewayServer({
+    host: '127.0.0.1', port: 0, adminPort: null, dataDir,
+    publicUrl: 'https://quaybot.cc.cd', requireAccount: false,
+    logger: silentLogger,
+  })
+  const addr = await hub.listen()
+  const base = `http://127.0.0.1:${addr.port}`
+  const WINDOW = 1024 * 1024
+  const TOTAL = 5 * WINDOW + 333
+  let agentWs = null
+  let receivedBytes = 0
+  let requestEnded = false
+  let autoCredit = false
+  let uncredited = 0
+  let maxUncredited = 0
+  let responseId = ''
+  const chunks = []
+
+  const grantCredit = (bytes) => {
+    if (bytes > 0) agentWs.sendText(JSON.stringify({ type: 'upload-credit', id: responseId, bytes }))
+  }
+
+  try {
+    agentWs = await connectWebSocket(`${base.replace('http:', 'ws:')}/agent/credit`, {
+      headers: {
+        'X-Agent-Secret': 'credit-agent-secret-0123456789',
+        'X-Agent-Proto': '2',
+        'X-Agent-Capabilities': 'upload-credit-v1',
+        'X-Agent-Lane': 'default',
+      },
+    })
+    agentWs.on('message', (payload, isText) => {
+      if (isText) {
+        let msg
+        try { msg = JSON.parse(payload.toString('utf8')) } catch { return }
+        if (msg.type === 'req-start') responseId = msg.id
+        if (msg.type === 'req-end' && msg.id === responseId) {
+          requestEnded = true
+          const reply = Buffer.from(JSON.stringify({ bytes: receivedBytes }))
+          agentWs.sendText(JSON.stringify({ type: 'res', id: responseId, status: 200, headers: { 'content-type': 'application/json' }, bodyB64: reply.toString('base64') }))
+        }
+        if (msg.type === 'req-cancel' && msg.id === responseId) requestEnded = true
+        return
+      }
+      const frame = decodeBinFrame(payload)
+      if (!frame || frame.type !== 0x02 || frame.meta?.id !== responseId) return
+      receivedBytes += frame.payload.length
+      uncredited += frame.payload.length
+      maxUncredited = Math.max(maxUncredited, uncredited)
+      if (autoCredit && uncredited >= WINDOW) {
+        grantCredit(uncredited)
+        uncredited = 0
+      }
+    })
+
+    const body = Buffer.alloc(TOTAL, 0x6d)
+    const responsePromise = new Promise((resolve, reject) => {
+      const req = http.request(`${base}/credit/upload`, {
+        method: 'POST',
+        headers: { 'content-length': String(body.length) },
+      }, (res) => {
+        const list = []
+        res.on('data', (c) => list.push(c))
+        res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(list) }))
+      })
+      req.on('error', reject)
+      req.end(body)
+    })
+
+    for (let i = 0; i < 200 && receivedBytes < WINDOW; i += 1) await new Promise((r) => setTimeout(r, 5))
+    assert.ok(responseId, 'Agent 收到 req-start')
+    assert.ok(receivedBytes >= WINDOW, `应至少消耗一个窗口，实际 ${receivedBytes}`)
+    await new Promise((r) => setTimeout(r, 80))
+    assert.ok(receivedBytes <= WINDOW + 128 * 1024, `无信用时传输应停在窗口附近，实际 ${receivedBytes}`)
+    assert.ok(maxUncredited <= WINDOW + 128 * 1024, `未确认字节应受窗口 + 单帧上界约束，峰值 ${maxUncredited}`)
+    assert.equal(requestEnded, false, '信用耗尽后上传尚未 req-end')
+
+    autoCredit = true
+    grantCredit(uncredited)
+    uncredited = 0
+    const response = await responsePromise
+    assert.equal(response.status, 200)
+    assert.deepEqual(JSON.parse(response.body.toString('utf8')), { bytes: TOTAL })
+    assert.equal(receivedBytes, TOTAL, '恢复信用后所有上传字节完整到达')
+    assert.equal(requestEnded, true, '最后一个字节后收到 req-end')
+  } finally {
+    try { agentWs?.close(1000) } catch {}
+    await hub.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('传输加速回归：掩码对齐正确性、零拷贝下行与分块聚合不破坏流式语义', async () => {
+  // 1) 掩码对齐：任意 buffer 起始偏移 + 任意长度，必须与逐字节参考实现完全一致
+  //    （新实现走到 8 字节对齐的 BigUint64Array 快路径，这里专门打各种非对齐起点）
+  const sizes = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 127, 128, 129, 1023, 4096, 65535, 65536]
+  for (const len of sizes) {
+    for (let shift = 0; shift < 9; shift += 1) {
+      const raw = Buffer.allocUnsafe(len + shift + 8)
+      for (let i = 0; i < raw.length; i += 1) raw[i] = (i * 41 + 7) & 0xff
+      const expected = Buffer.from(raw)
+      // 经 WS 客户端掩码路径发出、服务端解掩码后必须还原原始字节（掩码是自逆的）
+      const parsed = new FrameParser({ expectMasked: true })
+      const framed = encodeFrame({ opcode: OPCODE.BINARY, payload: raw.subarray(shift, shift + len), mask: true })
+      const got = []
+      for (let off = 0; off < framed.length; off += 97) {
+        got.push(...parsed.push(framed.subarray(off, Math.min(off + 97, framed.length))))
+      }
+      assert.equal(got.length, 1, `len=${len} shift=${shift}`)
+      assert.equal(Buffer.compare(got[0].payload, expected.subarray(shift, shift + len)), 0, `mask mismatch len=${len} shift=${shift}`)
+    }
+  }
+
+  // 2) 大响应下行逐字节一致 + 分块聚合后仍保持完整（不丢尾块）
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-remote-agg-'))
+  const BIG = 3 * 1024 * 1024 + 12345 // 故意不是帧长整数倍，验证尾块不被聚合吞掉
+  const payload = Buffer.allocUnsafe(BIG)
+  for (let i = 0; i < BIG; i += 1) payload[i] = (i * 13 + 5) & 0xff
+  const localSrv = http.createServer((req, res) => {
+    if (req.url === '/stream') {
+      // 模拟 SSE：多个小事件，间隔下发；聚合若生效会卡住，这里要求逐事件直达
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+      let i = 0
+      const timer = setInterval(() => {
+        res.write(`data: tick-${i}\n\n`)
+        i += 1
+        if (i >= 5) { clearInterval(timer); res.end() }
+      }, 20)
+      return
+    }
+    if (req.url === '/big') {
+      res.writeHead(200, { 'content-type': 'application/octet-stream' })
+      res.end(payload)
+      return
+    }
+    if (req.url === '/__dsh/e2e') {
+      const chunks = []
+      req.on('data', (c) => chunks.push(c))
+      req.on('end', () => {
+        const buf = Buffer.concat(chunks)
+        res.writeHead(200, { 'content-type': 'application/octet-stream' })
+        res.end(buf)
+      })
+      return
+    }
+    res.writeHead(200); res.end('ok')
+  })
+  await new Promise((r) => localSrv.listen(0, '127.0.0.1', r))
+  const localPort = localSrv.address().port
+
+  const mails = []
+  const hub = createGatewayServer({
+    host: '127.0.0.1', port: 0, adminPort: null, dataDir,
+    publicUrl: 'https://quaybot.cc.cd', requireAccount: true,
+    sendMail: async (m) => { mails.push(m) }, logger: silentLogger,
+  })
+  const addr = await hub.listen()
+  const base = `http://127.0.0.1:${addr.port}`
+  let agent = null
+  try {
+    // 与其它用例一致：历史浏览器接口被透明映射到 app-* 通道
+    await fetch(`${base}/api/auth/send-code`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ email: 'agg@example.com', purpose: 'register' }),
+    })
+    assert.ok(mails.length > 0, '验证码邮件应已投递（用于取注册码）')
+    const reg = await (await fetch(`${base}/api/auth/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        email: 'agg@example.com', code: mails[0].code, password: 'Password1234',
+        confirmPassword: 'Password1234', registerDevice: true,
+      }),
+    })).json()
+
+    agent = createGatewayAgent({
+      gatewayUrl: base, hostId: 'agg/remote1', secret: reg.user.agentSecret,
+      localPort, e2eStrict: false, logger: silentLogger,
+    })
+    agent.start()
+    for (let i = 0; i < 200; i += 1) {
+      if (hub.describe().agentConns >= 2) break
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    assert.ok(hub.describe().agentConns >= 2, 'agent 双泳道应已连上')
+
+    const bigRes = await fetch(`${base}/agg/remote1/big`)
+    const got = Buffer.from(await bigRes.arrayBuffer())
+    assert.equal(got.length, BIG, '聚合后总字节数必须一致')
+    assert.equal(Buffer.compare(got, payload), 0, '聚合后内容必须逐字节一致')
+
+    // SSE 必须逐事件到达（聚合不能把 <1 帧的流卡在缓冲里）
+    const ticks = []
+    const sseRes = await fetch(`${base}/agg/remote1/stream`)
+    assert.equal(sseRes.headers.get('content-type'), 'text/event-stream')
+    const reader = sseRes.body.getReader()
+    const dec = new TextDecoder()
+    const deadline = Date.now() + 5000
+    while (Date.now() < deadline) {
+      const { value, done } = await reader.read()
+      if (done) break
+      ticks.push(dec.decode(value, { stream: true }))
+      if (ticks.join('').includes('tick-4')) break
+    }
+    assert.ok(ticks.length >= 3, `SSE 应逐事件下发，实际 ${ticks.length} 个 chunk`)
+    assert.ok(ticks.join('').includes('tick-0') && ticks.join('').includes('tick-4'), 'SSE 事件必须完整')
+  } finally {
+    try { agent?.stop() } catch {}
+    await hub.close()
+    await new Promise((r) => localSrv.close(r))
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})

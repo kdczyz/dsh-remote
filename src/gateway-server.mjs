@@ -31,11 +31,13 @@ const HOST_COOKIE_NAME = 'dsh-auth-gw-host'
 const LEGACY_HOST_COOKIE_NAME = 'dsh_gw_host'
 const ADMIN_COOKIE_NAME = 'dsh_hub_admin'
 const USER_COOKIE_NAME = 'dsh_hub_user'
-const REQ_CHUNK_BYTES = 64 * 1024
+const REQ_CHUNK_BYTES = 128 * 1024
 const FIRST_BYTE_TIMEOUT_MS = 90_000
 const STREAM_IDLE_TIMEOUT_MS = 180_000
 const MAX_REQ_BODY_BYTES = 100 * 1024 * 1024
 const RT_E2E_MAX_REQ_BYTES = 16 * 1024
+// 流式上传的应用层信用窗口：限制网关与 Agent 间单请求最多约 1MiB 未确认负载。
+const UPLOAD_CREDIT_WINDOW_BYTES = 1024 * 1024
 const AGENT_PING_IDLE_MS = 15_000
 const AGENT_DEAD_RT_MS = 65_000
 const AGENT_DEAD_BULK_MS = 110_000
@@ -553,10 +555,14 @@ class HostRoom {
     this.lastHostIp = ''
   }
 
-  addAgent(ws, { lane, protoVer, e2eMode, ip = '' }) {
+  addAgent(ws, { lane, protoVer, e2eMode, capabilities = [], ip = '' }) {
     const now = Date.now()
     const wasOffline = this.allAgents.size === 0
-    const record = { ws, lane, protoVer, e2eMode, ip: String(ip || ''), connectedAt: now, lastActivityAt: now }
+    const record = {
+      ws, lane, protoVer, e2eMode,
+      capabilities: new Set(Array.isArray(capabilities) ? capabilities.map(String) : []),
+      ip: String(ip || ''), connectedAt: now, lastActivityAt: now,
+    }
     // 按泳道踢除旧僵尸连接：rt 与 bulk 双泳道并存互不干扰
     if (lane === 'default') {
       for (const old of [...this.allAgents]) {
@@ -727,21 +733,32 @@ class HostRoom {
     }
 
     const hasBody = !['GET', 'HEAD'].includes(req.method)
+    const clientSaysStream = String(req.headers['content-length'] || '') === ''
+    const declaredLen = Number(req.headers['content-length'] || 0) || 0
+    // 先选出真实承载连接，避免给 v1 Agent 发它不支持的 req-start/REQ_CHUNK 二进制流协议。
+    // 对 chunked/未知长度 E2E 小包保留 rt 路由；已知大包落 bulk。
+    const isSmallE2e = upstreamPath === '/__dsh/e2e'
+      && (clientSaysStream || declaredLen <= RT_E2E_MAX_REQ_BYTES)
+    const preferredLane = (isRealtimeControlPath(upstreamPath) || isSmallE2e) ? 'rt' : 'bulk'
+    const agent = this.pickAgent(preferredLane)
+    if (!agent) {
+      return sendJson(res, 503, { error: 'agent_offline', hostId: this.hostId }, corsHeaders)
+    }
+    // 大请求体不落内存：直接按块边读边封 REQ_CHUNK 帧推给宿主机。
+    // 旧实现把整个 body 读进内存后再切块，上传大文件时峰值内存等于文件大小，
+    // 且必须等到最后一个字节才发出第一帧，首字节时延与内存都随文件线性增长。
+    const wantsStreaming = hasBody
+      && agent.protoVer >= 2
+      && !isRealtimeControlPath(upstreamPath)
+      && (declaredLen > REQ_CHUNK_BYTES || clientSaysStream)
+
     let bodyBuf = null
-    if (hasBody) {
+    if (hasBody && !wantsStreaming) {
       try {
         bodyBuf = await readRequestBody(req)
       } catch (err) {
         return sendJson(res, 413, { error: String(err?.message || 'body_error') }, corsHeaders)
       }
-    }
-
-    // 交互式小包 E2EE API（<= 16KB，如聊天、点击、状态查询）与握手控制路径走低延迟 rt 泳道，大文件/静态资源走 bulk 泳道
-    const isSmallE2e = upstreamPath === '/__dsh/e2e' && (!bodyBuf || bodyBuf.length <= RT_E2E_MAX_REQ_BYTES)
-    const preferredLane = (isRealtimeControlPath(upstreamPath) || isSmallE2e) ? 'rt' : 'bulk'
-    const agent = this.pickAgent(preferredLane)
-    if (!agent) {
-      return sendJson(res, 503, { error: 'agent_offline', hostId: this.hostId }, corsHeaders)
     }
 
     const id = randomUUID()
@@ -800,6 +817,129 @@ class HostRoom {
       method: req.method,
       path: `${upstreamPath}${url.search}`,
       headers: fwdHeaders,
+    }
+
+    // ── 流式上行：边读边封 REQ_CHUNK，内存峰值降到一帧，首帧不必等整个 body 到齐
+    if (wantsStreaming && agent.protoVer >= 2) {
+      let received = 0
+      let chunks = []
+      let chunksLen = 0
+      let inFlightBytes = 0
+      let pausedForCredit = false
+      let ended = false
+
+      const frameMeta = Buffer.from(JSON.stringify({ id }), 'utf8')
+      const headerLen = 4 + frameMeta.length
+      // 直接把字节写进「帧头 + 载荷」的同一个缓冲：一次分配、一次拷贝，
+      // 既保持流式（内存上限 ≈ 一个帧），又不为每块多做一次 subarray→copy。
+      const emitFrame = (body, bodyLen) => {
+        const out = Buffer.allocUnsafe(headerLen + bodyLen)
+        out[0] = BIN_MAGIC
+        out[1] = BIN_TYPE.REQ_CHUNK
+        out[2] = (frameMeta.length >> 8) & 0xff
+        out[3] = frameMeta.length & 0xff
+        frameMeta.copy(out, 4)
+        body.copy(out, headerLen, 0, bodyLen)
+        inFlightBytes += bodyLen
+        agent.ws.sendBinary(out)
+      }
+
+      const flushChunks = () => {
+        if (chunksLen === 0 || agent.ws.closed) return
+        if (chunks.length === 1 && chunks[0].length <= REQ_CHUNK_BYTES) {
+          emitFrame(chunks[0], chunks[0].length)
+        } else {
+          let acc = Buffer.allocUnsafe(Math.min(chunksLen, REQ_CHUNK_BYTES))
+          let accLen = 0
+          for (const c of chunks) {
+            let src = c
+            while (src.length > 0) {
+              const room = REQ_CHUNK_BYTES - accLen
+              const take = Math.min(room, src.length)
+              src.copy(acc, accLen, 0, take)
+              accLen += take
+              if (accLen === REQ_CHUNK_BYTES) {
+                emitFrame(acc, accLen)
+                acc = Buffer.allocUnsafe(Math.min(REQ_CHUNK_BYTES, Math.max(0, chunksLen)))
+                accLen = 0
+              }
+              src = src.subarray(take)
+            }
+          }
+          if (accLen > 0) emitFrame(acc, accLen)
+        }
+        chunks = []
+        chunksLen = 0
+      }
+
+      const finish = (err) => {
+        if (ended) return
+        ended = true
+        pausedForCredit = false
+        req.removeListener('data', onData)
+        req.removeListener('end', onEnd)
+        req.removeListener('error', onError)
+        req.removeListener('aborted', onAborted)
+        try { req.resume() } catch {}
+        try { flushChunks() } catch {}
+        try {
+          if (err) agent.ws.sendText(JSON.stringify({ type: 'req-cancel', id }))
+          else agent.ws.sendText(JSON.stringify({ type: 'req-end', id }))
+        } catch {}
+      }
+
+      const onData = (chunk) => {
+        if (ended || agent.ws.closed) return
+        received += chunk.length
+        if (received > MAX_REQ_BODY_BYTES) {
+          finish(true)
+          clearTimeout(entry.timer)
+          this.pending.delete(id)
+          sendJson(res, 413, { error: 'request_body_too_large' }, corsHeaders)
+          try { req.destroy() } catch {}
+          return
+        }
+        this.accountStore?.recordTraffic?.(this.hostId, { bytesUp: chunk.length })
+        chunks.push(chunk)
+        chunksLen += chunk.length
+        if (chunksLen >= REQ_CHUNK_BYTES) {
+          try { flushChunks() } catch {}
+        }
+        if (creditEnabled && inFlightBytes >= UPLOAD_CREDIT_WINDOW_BYTES && !pausedForCredit) {
+          pausedForCredit = true
+          try { req.pause() } catch {}
+        }
+      }
+
+      const onEnd = () => finish(false)
+      const onError = () => finish(true)
+      const onAborted = () => finish(true)
+      const creditEnabled = agent.capabilities?.has('upload-credit-v1') === true
+      const onCredit = (creditBytes) => {
+        if (!creditEnabled || ended) return
+        inFlightBytes = Math.max(0, inFlightBytes - Math.max(0, Number(creditBytes) || 0))
+        if (pausedForCredit && inFlightBytes + REQ_CHUNK_BYTES <= UPLOAD_CREDIT_WINDOW_BYTES) {
+          pausedForCredit = false
+          try { req.resume() } catch {}
+        }
+      }
+      entry.onUploadCredit = onCredit
+
+      try {
+        agent.ws.sendText(JSON.stringify({
+          type: 'req-start', ...meta,
+          ...(creditEnabled ? { creditWindow: UPLOAD_CREDIT_WINDOW_BYTES } : {}),
+        }))
+      } catch (err) {
+        clearTimeout(entry.timer)
+        this.pending.delete(id)
+        return sendJson(res, 502, { error: 'agent_send_failed', detail: String(err?.message || err) })
+      }
+      req.on('data', onData)
+      req.on('end', onEnd)
+      req.on('error', onError)
+      req.on('aborted', onAborted)
+      return
     }
 
     try {
@@ -993,6 +1133,12 @@ class HostRoom {
   #onAgentText(record, raw) {
     let msg
     try { msg = JSON.parse(raw) } catch { return }
+
+    if (msg.type === 'upload-credit' && typeof msg.id === 'string') {
+      const entry = this.pending.get(msg.id)
+      if (entry?.agent === record) entry.onUploadCredit?.(msg.bytes)
+      return
+    }
 
     if (msg.type === 'agent-policy') {
       const nextMode = msg.e2eStrict ? 'strict' : 'optional'
@@ -2173,13 +2319,15 @@ export function createGatewayServer({
 
       const lane = normalizeAgentLane(req.headers['x-agent-lane'])
       const protoVer = Number(req.headers['x-agent-proto'] || 1) >= 2 ? 2 : 1
+      const capabilities = String(req.headers['x-agent-capabilities'] || '')
+        .split(',').map((item) => item.trim()).filter(Boolean)
       const rawE2e = String(req.headers['x-agent-e2e'] || req.headers['x-dsh-e2e-mode'] || '').toLowerCase()
       const e2eMode = rawE2e === 'strict' ? 'strict' : 'optional'
       const agentWs = acceptUpgradeWithExtraHeaders(req, socket, head, { maxPayload: 64 * 1024 * 1024 })
       if (!agentWs) return
       const room = getRoom(hostId)
       const hostIp = extractClientIp(req, trustedProxySet)
-      room.addAgent(agentWs, { lane, protoVer, e2eMode, ip: hostIp })
+      room.addAgent(agentWs, { lane, protoVer, e2eMode, capabilities, ip: hostIp })
       logger?.info?.(`dsh-gateway-hub: agent connected host=${hostId} lane=${lane} proto=v${protoVer} e2e=${e2eMode} ip=${hostIp}`)
       return
     }

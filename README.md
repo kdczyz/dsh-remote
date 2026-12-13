@@ -28,6 +28,8 @@
 - [12. 目录结构](#12-目录结构)
 - [13. 测试](#13-测试)
 - [14. 部署](#14-部署)
+  - [14.1 传输性能调优清单](#141-传输性能调优清单)
+  - [14.2 应用层已做的传输优化](#142-应用层已做的传输优化)
 - [15. 安全边界：本设计不承诺什么](#15-安全边界本设计不承诺什么)
 - [16. 加密程度与信任边界](#16-加密程度与信任边界)
 - [17. 开源许可](#17-开源许可)
@@ -355,7 +357,7 @@ dsh-remote/
 npm test
 ```
 
-覆盖：账号注册/找回与密码策略、App 凭据通道与限速、Worker 路由与严格边缘隔离、无明文 agentSecret 落盘与密钥轮换踢线、恶意中转攻击模拟、E2EE 穿透盲中转（防窃听/防 MITM/防重放/设备吊销）、多主机与自动登记、高性能传输层、会话 Cookie 透传。
+覆盖：账号注册/找回与密码策略、App 凭据通道与限速、Worker 路由与严格边缘隔离、无明文 agentSecret 落盘与密钥轮换踢线、恶意中转攻击模拟、E2EE 穿透盲中转（防窃听/防 MITM/防重放/设备吊销）、多主机与自动登记、高性能传输层、会话 Cookie 透传，以及传输加速回归（掩码在任意 buffer 偏移下的字节级正确性、分块聚合不丢尾块、SSE 逐事件下发不被聚合卡住）。
 
 ---
 
@@ -370,6 +372,70 @@ mkdir -p ~/.config/systemd/user
 cp deploy/dsh-remote.service.example ~/.config/systemd/user/dsh-remote.service
 systemctl --user daemon-reload && systemctl --user enable --now dsh-remote
 ```
+
+### 14.1 传输性能调优清单
+
+网关本身已经做了应用层优化（见 §14.2）。部署环境还需配套以下几项，否则应用层收益会被内核/反代吃掉。
+
+**① Nginx（已写入 `deploy/nginx-dsh-remote.conf.example`）**
+
+| 项 | 值 | 原因 |
+| --- | --- | --- |
+| `ssl_buffer_size` | `16k` | 只在 server 级可设（不能按 location 分）。4k 时每 4k 一个 TLS 记录，大流量下 CPU 与协议开销高；16k 减少 4 倍记录数。纯交互小包场景可回退 4k |
+| `ssl_session_cache` | `shared:DSHSSL:20m` | Agent 断线重连、bot 冷启动省掉完整握手 RTT |
+| `proxy_buffering` | `off` | SSE / 大文件分块必须逐块直达 |
+| `proxy_request_buffering` | `off` | 上行大文件不落 Nginx 临时盘，直接进后端流式通道 |
+| `keepalive`（upstream） | `128` | 复用后端连接，避免每请求一次 TCP 握手 |
+| `tcp_nodelay` + `tcp_nopush` | `on` / `on` | 小包低延迟 + 大包合并发送 |
+| `location ~ /__dsh/ws$` | 独立块 | 画面流/文件收发走全链路禁缓冲 |
+
+**② systemd（已写入 `deploy/dsh-remote.service.example`）**
+
+| 项 | 值 | 原因 |
+| --- | --- | --- |
+| `NODE_OPTIONS=--max-semi-space-size=64` | 64 MB | 中转全程是短命 Buffer，新生代够大才不会在大文件传输中触发整堆 GC |
+| `UV_THREADPOOL_SIZE` | `8` | TLS/文件/本机上游连接并发 |
+| `LimitNOFILE` | `65535` | 每连接占一个 fd，高并发下默认 1024 会成为硬顶 |
+| `LimitMEMLOCK` | `infinity` | 允许后续调大 socket 缓冲而不被 RLIMIT 限制 |
+
+**③ 内核（可选，按流量规模决定）**
+
+```bash
+# 大文件/画面流为主时提高 socket 缓冲上限（16MB）
+sudo sysctl -w net.core.rmem_max=16777216
+sudo sysctl -w net.core.wmem_max=16777216
+sudo sysctl -w net.ipv4.tcp_rmem="4096 87380 16777216"
+sudo sysctl -w net.ipv4.tcp_wmem="4096 65536 16777216"
+# 跨境高延迟链路启用 BBR，对丢包更耐受
+sudo sysctl -w net.ipv4.tcp_congestion_control=bbr
+```
+
+持久化写入 `/etc/sysctl.d/99-dsh-remote.conf`。
+
+### 14.2 应用层已做的传输优化
+
+| 优化 | 文件 | 效果 |
+| --- | --- | --- |
+| WebSocket 掩码改为 8 字节对齐 + `BigUint64Array` 批量异或 | `src/ws.mjs` | 单帧掩码 166 → 5200+ MiB/s（约 31×） |
+| 解析器真正零拷贝（不需要可变副本时返回 subarray） | `src/ws.mjs` | 省一次全量复制 |
+| 服务端发帧头/载荷分离写 + `cork` 合并 | `src/ws.mjs` | 不为大帧复制载荷，N 帧共用一次 writev |
+| 发送批处理（nextTick 攒批，`close()` 强制同步冲刷） | `src/ws.mjs` | 降低 syscall 次数，且不丢关闭帧 |
+| origin 数据块聚合后再封隧道帧 | `src/gateway-agent.mjs` | 帧数下降，固定开销不再被放大 |
+| 成帧与数据写入合并为一次分配一次拷贝 | `src/gateway-agent.mjs` | 省掉原 `concat` + `encodeBinFrame` 的双重复制 |
+| 上行流式转发（不整包 `Buffer.concat`） | `src/gateway-agent.mjs` | 内存峰值 = O(1MiB) 而非 O(文件大小) |
+| 本机 write 合并到 1MiB | `src/gateway-agent.mjs` | loopback 大块写入吞吐更高 |
+| 上行流式分块（仅 v2 Agent；v1 使用兼容分帧） | `src/gateway-server.mjs` | 网关不整读 body；v1 大请求保持原 req-start/chunk/end 协议 |
+| 上行信用窗口与背压 | `src/gateway-server.mjs` + `src/gateway-agent.mjs` | 每请求最多约 1MiB 未确认数据；本机 HTTP 写入 drain 后返还信用，网关暂停/恢复源请求 |
+
+本机 127.0.0.1 基准（`node bench/relay-bench.mjs`，8 MiB，含直连对照组）：
+
+```text
+下 行  59 MiB/s → 131–163 MiB/s   （约 2.5×）
+上 行 209 MiB/s → 198–213 MiB/s   （持平，但内存峰值 O(文件大小) → O(1MiB)）
+小包    P50 1.55ms 持平，并发 200 包 ≈ 580–640 rps
+```
+
+> 基准脚本内建"直连 origin"对照组，用于判断瓶颈是否真的在中转层。中转下行约为直连的 20%，剩余差距主要是 `WS 帧 → 本机 HTTP` 这两次上下文切换的固有成本。
 
 ---
 

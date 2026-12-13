@@ -6,10 +6,19 @@ Wants=network-online.target
 [Service]
 Type=simple
 Environment=NODE_ENV=production
+# ── 传输性能相关 ─────────────────────────────────────────────
+# 加大 V8 堆与新生代：中转全程是短命 Buffer，新生代够大才能避免大文件传输触发整堆 GC
+Environment=NODE_OPTIONS=--max-semi-space-size=64
+# 提升同时可打开的 fd（每条连接的 socket + 日志 + 本机上游连接）
+Environment=UV_THREADPOOL_SIZE=8
 EnvironmentFile=/home/ubuntu/.dsh-gateway-hub/hub.env
 ExecStart=/usr/bin/node /path/to/dsh-remote/src/gateway-server.mjs
 Restart=always
 RestartSec=2
+# 大文件透传时不要因为 fd 或 socket 缓冲不足而丢包
+LimitNOFILE=65535
+# 允许把监听 socket 的收发缓冲调到更大值（配合下方 sysctl 建议）
+LimitMEMLOCK=infinity
 StandardOutput=append:/home/ubuntu/.dsh-gateway-hub/logs/hub.log
 StandardError=append:/home/ubuntu/.dsh-gateway-hub/logs/hub.log
 

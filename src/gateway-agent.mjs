@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url'
 import { connectWebSocket } from './ws.mjs'
 
 const CHUNK_BYTES = 128 * 1024
+const STREAM_WRITE_COALESCE = 1024 * 1024
 const HIGH_PRIO_MAX_RES = 32 * 1024
 const GZIP_MIN_BYTES = 1024
 const GZIP_LEVEL = 1
@@ -417,7 +418,7 @@ export function createGatewayAgent({
     })
   }
 
-  const forwardHttpRequest = (ws, { id, method, path, headers: rawHeaders, bodyBuf }) => {
+  const forwardHttpRequest = (ws, { id, method, path, headers: rawHeaders, bodyBuf, pipeFrom = null, streaming = false, onUpstreamReq = null, onCancel = null }) => {
     const headers = {}
     for (const [k, v] of Object.entries(rawHeaders || {})) {
       if (v === undefined) continue
@@ -454,6 +455,8 @@ export function createGatewayAgent({
     const clientAcceptsGzip = /\bgzip\b/i.test(String(headers['accept-encoding'] || ''))
     const originalHost = headers['x-forwarded-host'] || headers.host || ''
     delete headers.host
+    // 流式上行时保留原始 content-length：否则本机请求会退化成 chunked 编码，origin 侧多一层封装
+    const keepLen = streaming ? headers['content-length'] : undefined
     delete headers['content-length']
     delete headers['transfer-encoding']
     delete headers.connection
@@ -473,6 +476,7 @@ export function createGatewayAgent({
     }
 
     // 显式标记请求来自不可信公网中转，防止本机 DSH 将 127.0.0.1 误判为本机免密访问
+    if (keepLen) headers['content-length'] = keepLen
     headers['x-dsh-via-gateway'] = '1'
     headers['x-dsh-untrusted-relay'] = '1'
     headers['x-dsh-e2e-enforced'] = currentE2eStrict ? 'strict' : 'optional'
@@ -499,6 +503,7 @@ export function createGatewayAgent({
         const status = res.statusCode || 200
         const outHeaders = sanitizeResponseHeaders(res.headers)
         const streamNow = shouldStreamImmediately(outHeaders)
+        const streamImmediate = streamNow
         const canGzip = isCompressibleResponse(status, outHeaders, clientAcceptsGzip)
 
         let streaming = false
@@ -506,11 +511,72 @@ export function createGatewayAgent({
         let buffered = []
         let bufferedLen = 0
 
+        // 聚合 + 直接封帧：把 origin 的小 data 事件按隧道帧载荷粒度直接写进同一个缓冲区，
+        // 一次成帧、一次拷贝。旧实现先 Buffer.concat 再 encodeBinFrame，同一批字节要复制两遍。
+        const frameMeta = Buffer.from(JSON.stringify({ id }), 'utf8')
+        const frameHeaderLen = 4 + frameMeta.length
+        let pending = []      // 尚未凑满一帧的零散片段
+        let pendingLen = 0
+        let flushScheduled = false
+
+        /** 把一段 body 封成一个 RES_CHUNK 隧道帧（帧头 + body 一次性分配写入） */
+        const emitFrame = (body) => {
+          const out = Buffer.allocUnsafe(frameHeaderLen + body.length)
+          out[0] = BIN_MAGIC
+          out[1] = BIN_TYPE.RES_CHUNK
+          out[2] = (frameMeta.length >> 8) & 0xff
+          out[3] = frameMeta.length & 0xff
+          frameMeta.copy(out, 4)
+          body.copy(out, frameHeaderLen)
+          enqueueBin(ws, out, false)
+        }
+
+        /** 从 pending 头部取满一帧并封帧 */
+        const drainFullFrame = () => {
+          const take = Math.min(CHUNK_BYTES, pendingLen)
+          const body = Buffer.allocUnsafe(take)
+          let off = 0
+          while (off < take) {
+            const head = pending[0]
+            const n = Math.min(head.length, take - off)
+            head.copy(body, off, 0, n)
+            off += n
+            if (n === head.length) pending.shift()
+            else pending[0] = head.subarray(n)
+          }
+          pendingLen -= off
+          emitFrame(body)
+        }
+
+        const flushPending = () => {
+          flushScheduled = false
+          if (cancelled || pendingLen === 0) return
+          while (pendingLen >= CHUNK_BYTES) drainFullFrame()
+          if (pendingLen > 0) {
+            const body = pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingLen)
+            pending = []
+            pendingLen = 0
+            emitFrame(body)
+          }
+        }
+
+        // 流式/SSE 必须逐事件立即下发：聚合会把「不足一帧就暂停」的流卡住。
+        // 普通响应凑帧发送，并由下一 tick 兜底冲刷，保证小尾巴与慢速流不被延迟。
+        const aggregate = !streamImmediate
         const sendRawChunks = (buf) => {
-          if (cancelled) return
-          for (let off = 0; off < buf.length; off += CHUNK_BYTES) {
-            const slice = buf.subarray(off, Math.min(off + CHUNK_BYTES, buf.length))
-            enqueueBin(ws, encodeBinFrame(BIN_TYPE.RES_CHUNK, { id }, slice), false)
+          if (cancelled || buf.length === 0) return
+          if (!aggregate) {
+            for (let off = 0; off < buf.length; off += CHUNK_BYTES) {
+              emitFrame(buf.subarray(off, Math.min(off + CHUNK_BYTES, buf.length)))
+            }
+            return
+          }
+          pending.push(buf)
+          pendingLen += buf.length
+          while (pendingLen >= CHUNK_BYTES) drainFullFrame()
+          if (!flushScheduled) {
+            flushScheduled = true
+            setImmediate(flushPending)
           }
         }
 
@@ -526,6 +592,7 @@ export function createGatewayAgent({
             gzipStream.on('data', (gzChunk) => {
               sendRawChunks(Buffer.isBuffer(gzChunk) ? gzChunk : Buffer.from(gzChunk))
             })
+            gzipStream.on('end', () => { flushPending() })
             gzipStream.on('end', () => {
               activeReqs.delete(id)
               if (!cancelled) sendJson(ws, { type: 'res-end', id }, false)
@@ -546,6 +613,7 @@ export function createGatewayAgent({
               buffered = []
               bufferedLen = 0
             }
+            flushPending()
           }
         }
 
@@ -572,6 +640,7 @@ export function createGatewayAgent({
           if (streaming) {
             if (gzipStream) gzipStream.end()
             else {
+              flushPending()
               activeReqs.delete(id)
               sendJson(ws, { type: 'res-end', id }, false)
             }
@@ -611,9 +680,14 @@ export function createGatewayAgent({
       },
     )
 
+    try { onUpstreamReq?.(req) } catch {}
+
     activeReqs.set(id, {
       cancel() {
         cancelled = true
+        pending = []
+        pendingLen = 0
+        try { onCancel?.() } catch {}
         activeReqs.delete(id)
         try { activeGzip?.destroy() } catch {}
         try { activeRes?.destroy() } catch {}
@@ -633,8 +707,16 @@ export function createGatewayAgent({
       )
     })
     req.setTimeout(120_000, () => req.destroy(new Error('origin timeout')))
-    if (bodyBuf && bodyBuf.length > 0) req.end(bodyBuf)
-    else req.end()
+    if (pipeFrom) {
+      pipeFrom.pipe(req)
+      pipeFrom.on('error', (err) => { try { req.destroy(err) } catch {} })
+    } else if (streaming) {
+      // 由调用方在 req-start/req-chunk/req-end 里直接写，这里不能提前 end
+    } else if (bodyBuf && bodyBuf.length > 0) {
+      req.end(bodyBuf)
+    } else {
+      req.end()
+    }
   }
 
   const openLocalWs = async (ws, msg) => {
@@ -760,11 +842,16 @@ export function createGatewayAgent({
         entry.totalBytes += body.length
         if (entry.totalBytes > MAX_REQ_BODY_BYTES) {
           incomingReqs.delete(meta.id)
+          try { entry.stream?.destroy() } catch {}
           enqueueBin(
             ws,
             encodeBinFrame(BIN_TYPE.RES, { id: meta.id, status: 413, headers: { 'content-type': 'text/plain; charset=utf-8' } }, Buffer.from('payload too large')),
             true,
           )
+          return
+        }
+        if (entry.streaming) {
+          entry.emit(body)
           return
         }
         entry.chunks.push(body)
@@ -797,12 +884,96 @@ export function createGatewayAgent({
     }
 
     if (msg.type === 'req-start' && msg.id) {
-      incomingReqs.set(msg.id, {
+      // 流式上行：立刻建连并把网关侧数据直接灌进本机请求，
+      // 不再把整个 body 攒在 incomingReqs 里等 req-end（那样内存峰值等于请求体大小）。
+      // 直接把网关侧字节写进本机请求；建连完成前先小量暂存，避免多加一层流对象拷贝。
+      const entry = {
+        req: null, streaming: true, totalBytes: 0,
+        method: msg.method, path: msg.path, headers: msg.headers,
+        // 本机 loopback 对写入块大小很敏感（实测 64KB→231MiB/s、1MB→494MiB/s），
+        // 因此这里合到 1MiB 再写，既保留流式内存上限，又拿回大块写入的吞吐。
+        acc: [], accLen: 0,
+        creditPending: 0,
+        blocked: false,
+        endRequested: false,
+      }
+      incomingReqs.set(msg.id, entry)
+
+      const flushEntry = () => {
+        if (!entry.req || entry.blocked) return
+        while (entry.accLen >= STREAM_WRITE_COALESCE || (entry.endRequested && entry.accLen > 0)) {
+          const take = entry.accLen >= STREAM_WRITE_COALESCE ? STREAM_WRITE_COALESCE : entry.accLen
+          let merged
+          if (entry.acc.length === 1 && entry.acc[0].length === take) {
+            merged = entry.acc[0]
+            entry.acc = []
+            entry.accLen = 0
+          } else {
+            merged = Buffer.allocUnsafe(take)
+            let copied = 0
+            while (copied < take) {
+              const head = entry.acc[0]
+              const n = Math.min(head.length, take - copied)
+              head.copy(merged, copied, 0, n)
+              copied += n
+              if (n === head.length) entry.acc.shift()
+              else entry.acc[0] = head.subarray(n)
+            }
+            entry.accLen -= take
+          }
+          const accepted = entry.req.write(merged)
+          entry.creditPending += take
+          if (!accepted) {
+            entry.blocked = true
+            entry.req.once('drain', () => {
+              entry.blocked = false
+              const bytes = entry.creditPending
+              entry.creditPending = 0
+              sendJson(ws, { type: 'upload-credit', id: msg.id, bytes }, true)
+              flushEntry()
+            })
+            return
+          }
+          const bytes = entry.creditPending
+          entry.creditPending = 0
+          sendJson(ws, { type: 'upload-credit', id: msg.id, bytes }, true)
+        }
+        if (entry.endRequested && entry.accLen === 0 && !entry.blocked) {
+          incomingReqs.delete(msg.id)
+          try { entry.req.end() } catch {}
+        }
+      }
+
+      entry.emit = (body) => {
+        entry.acc.push(body)
+        entry.accLen += body.length
+        flushEntry()
+      }
+      entry.finish = () => {
+        entry.endRequested = true
+        if (entry.accLen === 0 && !entry.req) {
+          incomingReqs.delete(msg.id)
+          return
+        }
+        flushEntry()
+      }
+
+      forwardHttpRequest(ws, {
+        id: msg.id,
         method: msg.method,
         path: msg.path,
         headers: msg.headers,
-        chunks: [],
-        totalBytes: 0,
+        bodyBuf: null,
+        streaming: true,
+        onCancel: () => {
+          incomingReqs.delete(msg.id)
+          entry.acc = []
+          entry.accLen = 0
+        },
+        onUpstreamReq: (req) => {
+          entry.req = req
+          flushEntry()
+        },
       })
       return
     }
@@ -814,6 +985,11 @@ export function createGatewayAgent({
       entry.totalBytes += buf.length
       if (entry.totalBytes > MAX_REQ_BODY_BYTES) {
         incomingReqs.delete(msg.id)
+        if (entry.streaming) {
+          entry.acc = []
+          entry.accLen = 0
+          try { activeReqs.get(msg.id)?.cancel() } catch {}
+        }
         enqueueBin(
           ws,
           encodeBinFrame(BIN_TYPE.RES, { id: msg.id, status: 413, headers: { 'content-type': 'text/plain; charset=utf-8' } }, Buffer.from('payload too large')),
@@ -821,7 +997,11 @@ export function createGatewayAgent({
         )
         return
       }
-      entry.chunks.push(buf)
+      if (entry.streaming) {
+        entry.emit(buf)
+      } else {
+        entry.chunks.push(buf)
+      }
       return
     }
 
@@ -829,6 +1009,10 @@ export function createGatewayAgent({
       const entry = incomingReqs.get(msg.id)
       if (!entry) return
       incomingReqs.delete(msg.id)
+      if (entry.streaming) {
+        entry.finish()
+        return
+      }
       forwardHttpRequest(ws, {
         id: msg.id,
         method: entry.method,
@@ -973,6 +1157,7 @@ export function createGatewayAgent({
       const headers = {
         'X-Agent-Secret': currentSecret,
         'X-Agent-Proto': '2',
+        'X-Agent-Capabilities': 'upload-credit-v1',
         'X-Agent-E2E': currentE2eStrict ? 'strict' : 'optional',
         'X-DSH-E2E-Mode': currentE2eStrict ? 'strict' : 'optional',
         'X-Agent-Lane': lane.name,
