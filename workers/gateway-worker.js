@@ -32,6 +32,11 @@ const LEGACY_HOST_COOKIE_NAME = 'dsh_gw_host'
 const REQ_CHUNK_BYTES = 64 * 1024
 const FIRST_BYTE_TIMEOUT_MS = 45_000
 const STREAM_IDLE_TIMEOUT_MS = 120_000
+const LATENCY_RATE_CAPACITY = 20
+const LATENCY_RATE_REFILL_PER_SEC = 1
+const LATENCY_RATE_TTL_MS = 10 * 60_000
+const latencyRateBuckets = new Map()
+let latencySweepAt = Date.now()
 const NULL_BODY_STATUSES = new Set([101, 204, 205, 304])
 
 const BIN_MAGIC = 0x44 // 'D'
@@ -90,6 +95,11 @@ function resolveLocationHint(request) {
   if (continent === 'EU' || continent === 'AF') return 'weur'
   if (continent === 'NA' || continent === 'SA') return 'wnam'
   return 'apac'
+}
+
+function normalizeIp(raw) {
+  const value = String(raw || '').trim()
+  return value.startsWith('::ffff:') ? value.slice(7) : value
 }
 
 function json(obj, status = 200, extraHeaders = {}) {
@@ -781,6 +791,59 @@ export class DshHub {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url)
+
+    // 延迟探测在 Worker 边缘直接响应，不唤醒 Durable Object 或宿主 Agent。
+    if (url.pathname === '/api/latency') {
+      const headers = {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store, no-cache, must-revalidate',
+        pragma: 'no-cache',
+        expires: '0',
+        'access-control-allow-origin': '*',
+        'access-control-allow-methods': 'GET, OPTIONS',
+        'access-control-allow-headers': 'Accept, Content-Type',
+        'access-control-max-age': '600',
+        'timing-allow-origin': '*',
+        vary: 'Origin',
+      }
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers })
+      if (request.method !== 'GET') {
+        return json({ ok: false, error: 'method_not_allowed' }, 405, { ...headers, allow: 'GET, OPTIONS' })
+      }
+
+      const now = Date.now()
+      if (now - latencySweepAt >= 60_000) {
+        for (const [key, bucket] of latencyRateBuckets) {
+          if (now - bucket.lastSeenAt > LATENCY_RATE_TTL_MS) latencyRateBuckets.delete(key)
+        }
+        latencySweepAt = now
+      }
+      const ip = normalizeIp(request.headers.get('cf-connecting-ip') || request.headers.get('x-real-ip') || 'unknown')
+      let bucket = latencyRateBuckets.get(ip)
+      if (!bucket) {
+        bucket = { tokens: LATENCY_RATE_CAPACITY, updatedAt: now, lastSeenAt: now }
+        latencyRateBuckets.set(ip, bucket)
+      }
+      bucket.tokens = Math.min(
+        LATENCY_RATE_CAPACITY,
+        bucket.tokens + Math.max(0, now - bucket.updatedAt) / 1000 * LATENCY_RATE_REFILL_PER_SEC,
+      )
+      bucket.updatedAt = now
+      bucket.lastSeenAt = now
+      if (bucket.tokens < 1) {
+        const retryAfter = Math.max(1, Math.ceil((1 - bucket.tokens) / LATENCY_RATE_REFILL_PER_SEC))
+        return json({ ok: false, error: 'rate_limited', retryAfterSec: retryAfter }, 429, {
+          ...headers,
+          'retry-after': String(retryAfter),
+        })
+      }
+      bucket.tokens -= 1
+      const requestId = crypto.randomUUID()
+      return json({ ok: true, serverTime: new Date().toISOString(), requestId }, 200, {
+        ...headers,
+        'x-request-id': requestId,
+      })
+    }
 
     // 顶层健康检查（不打 Durable Object，零 DO 配额消耗）
     if (url.pathname === '/ping' || url.pathname === '/healthz') {

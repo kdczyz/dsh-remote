@@ -10,7 +10,7 @@ import { createGatewayAgent, isAgentAllowedStrictHttpPath, isAgentAllowedStrictW
 import { acceptUpgrade, connectWebSocket, encodeFrame, FrameParser, OPCODE } from '../src/ws.mjs'
 import { HubAccountStore, validateAccountPassword, emailPrefixToSlugBase } from '../src/hub-accounts.mjs'
 import { ClientDeviceIdentity, HostIdentityStore, parsePairingFragment } from '../src/e2ee-identity.mjs'
-import { DshHub, resolveInboundHost } from '../workers/gateway-worker.js'
+import workerEntry, { DshHub, resolveInboundHost } from '../workers/gateway-worker.js'
 
 // bot 网关只保留 App 凭据通道：测试里把“浏览器版账号 API”透明映射到 app-* 版本，
 // 并自动注入统一的 App 凭据，这样历史用例无需逐个改写即可继续验证同一套账号/设备能力。
@@ -324,6 +324,59 @@ test('dsh-remote 独立中转服务：账号注册/找回、密码策略(至少9
     try { agent?.stop() } catch {}
     await hub.close()
     await relay.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('延迟探测 API：返回不可缓存 JSON、支持预检并按客户端 IP 限流', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'dsh-remote-latency-'))
+  const hub = createGatewayServer({
+    host: '127.0.0.1', port: 0, adminPort: null, dataDir,
+    trustedProxyIps: ['127.0.0.1'], logger: silentLogger,
+  })
+  const addr = await hub.listen()
+  const base = `http://127.0.0.1:${addr.port}`
+  try {
+    const response = await fetch(`${base}/api/latency`, { headers: { 'x-forwarded-for': '198.51.100.10' } })
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('cache-control'), 'no-store, no-cache, must-revalidate')
+    assert.equal(response.headers.get('access-control-allow-origin'), '*')
+    assert.ok(response.headers.get('x-request-id'))
+    const data = await response.json()
+    assert.equal(data.ok, true)
+    assert.equal(typeof data.serverTime, 'string')
+    assert.ok(Number.isFinite(Date.parse(data.serverTime)))
+    assert.equal(data.requestId, response.headers.get('x-request-id'))
+
+    const preflight = await fetch(`${base}/api/latency`, {
+      method: 'OPTIONS',
+      headers: { origin: 'https://client.example', 'access-control-request-method': 'GET' },
+    })
+    assert.equal(preflight.status, 204)
+    assert.equal(preflight.headers.get('access-control-allow-origin'), '*')
+
+    let limited = null
+    for (let i = 0; i < 30; i += 1) {
+      const r = await fetch(`${base}/api/latency`, { headers: { 'x-forwarded-for': '198.51.100.20' } })
+      if (r.status === 429) { limited = r; break }
+    }
+    assert.ok(limited, '单 IP 突发请求应触发限流')
+    assert.ok(Number(limited.headers.get('retry-after')) >= 1)
+    assert.equal((await limited.json()).error, 'rate_limited')
+    assert.equal((await fetch(`${base}/api/latency`, { headers: { 'x-forwarded-for': '198.51.100.21' } })).status, 200)
+    assert.equal((await fetch(`${base}/api/latency`, { method: 'POST' })).status, 405)
+
+    const workerProbe = await workerEntry.fetch(new Request('https://gateway.example/api/latency', {
+      headers: { 'cf-connecting-ip': '198.51.100.30' },
+    }), {})
+    assert.equal(workerProbe.status, 200)
+    assert.equal(workerProbe.headers.get('cache-control'), 'no-store, no-cache, must-revalidate')
+    const workerData = await workerProbe.json()
+    assert.equal(workerData.ok, true)
+    assert.equal(workerData.requestId, workerProbe.headers.get('x-request-id'))
+    assert.equal((await workerEntry.fetch(new Request('https://gateway.example/api/latency', { method: 'POST' }), {})).status, 405)
+  } finally {
+    await hub.close()
     rmSync(dataDir, { recursive: true, force: true })
   }
 })

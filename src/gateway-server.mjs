@@ -38,6 +38,9 @@ const MAX_REQ_BODY_BYTES = 100 * 1024 * 1024
 const RT_E2E_MAX_REQ_BYTES = 16 * 1024
 // 流式上传的应用层信用窗口：限制网关与 Agent 间单请求最多约 1MiB 未确认负载。
 const UPLOAD_CREDIT_WINDOW_BYTES = 1024 * 1024
+const LATENCY_RATE_CAPACITY = 20
+const LATENCY_RATE_REFILL_PER_SEC = 1
+const LATENCY_RATE_TTL_MS = 10 * 60_000
 const AGENT_PING_IDLE_MS = 15_000
 const AGENT_DEAD_RT_MS = 65_000
 const AGENT_DEAD_BULK_MS = 110_000
@@ -1394,6 +1397,8 @@ export function createGatewayServer({
     logger,
   })
   const rooms = new Map() // hostId -> HostRoom
+  const latencyRateBuckets = new Map() // ip -> { tokens, updatedAt, lastSeenAt }
+  let latencySweepAt = Date.now()
   const clientEntryTemplate = String(clientUrlTemplate || '').trim()
 
   // ── App 原生登录专用通道 ──
@@ -2161,8 +2166,71 @@ export function createGatewayServer({
     return false
   }
 
+  const handleLatencyProbe = (req, res) => {
+    const headers = {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store, no-cache, must-revalidate',
+      pragma: 'no-cache',
+      expires: '0',
+      'access-control-allow-origin': '*',
+      'access-control-allow-methods': 'GET, OPTIONS',
+      'access-control-allow-headers': 'Accept, Content-Type',
+      'access-control-max-age': '600',
+      'timing-allow-origin': '*',
+      vary: 'Origin',
+    }
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, headers)
+      res.end()
+      return
+    }
+    if (req.method !== 'GET') {
+      sendJson(res, 405, { ok: false, error: 'method_not_allowed' }, { ...headers, allow: 'GET, OPTIONS' })
+      return
+    }
+
+    const now = Date.now()
+    if (now - latencySweepAt >= 60_000) {
+      for (const [key, bucket] of latencyRateBuckets) {
+        if (now - bucket.lastSeenAt > LATENCY_RATE_TTL_MS) latencyRateBuckets.delete(key)
+      }
+      latencySweepAt = now
+    }
+    const ip = extractClientIp(req, trustedProxySet) || 'unknown'
+    let bucket = latencyRateBuckets.get(ip)
+    if (!bucket) {
+      bucket = { tokens: LATENCY_RATE_CAPACITY, updatedAt: now, lastSeenAt: now }
+      latencyRateBuckets.set(ip, bucket)
+    }
+    bucket.tokens = Math.min(
+      LATENCY_RATE_CAPACITY,
+      bucket.tokens + Math.max(0, now - bucket.updatedAt) / 1000 * LATENCY_RATE_REFILL_PER_SEC,
+    )
+    bucket.updatedAt = now
+    bucket.lastSeenAt = now
+    if (bucket.tokens < 1) {
+      const retryAfter = Math.max(1, Math.ceil((1 - bucket.tokens) / LATENCY_RATE_REFILL_PER_SEC))
+      sendJson(res, 429, { ok: false, error: 'rate_limited', retryAfterSec: retryAfter }, {
+        ...headers,
+        'retry-after': String(retryAfter),
+      })
+      return
+    }
+    bucket.tokens -= 1
+    const requestId = randomUUID()
+    sendJson(res, 200, {
+      ok: true,
+      serverTime: new Date().toISOString(),
+      requestId,
+    }, { ...headers, 'x-request-id': requestId })
+  }
+
   const server = http.createServer((req, res) => {
     const url = new URL(req.url || '/', 'http://hub.invalid')
+    if (url.pathname === '/api/latency') {
+      handleLatencyProbe(req, res)
+      return
+    }
     if (url.pathname === '/ping' || url.pathname === '/healthz') {
       res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
       res.end('ok')

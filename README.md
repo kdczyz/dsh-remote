@@ -300,7 +300,8 @@ npm start
 
 | 路径 | 说明 |
 | --- | --- |
-| `GET /ping` `GET /healthz` | 健康检查，返回 `200 ok` |
+| `GET /ping` `GET /healthz` | 健康检查，返回 `200 ok`（只用于存活状态，不代表延迟样本） |
+| `GET /api/latency` | 公共中转延迟探测；不要求账号或 App Key；按客户端 IP 限流，绕过 Agent/DO 业务路由 |
 | `GET /auth` | 插件内嵌登录页（登录 / 注册 / 找回）；`?embed=1&parentOrigin=` 仅接受同源、`DSH_GATEWAY_PUBLIC_URL` 同源或白名单来源，其余 `403` |
 | `GET /api/auth/github/start`、`GET /auth/github/callback`、`POST /api/auth/github/plugin-ticket` | GitHub 授权登录与插件绑定票据（`state` 一次性） |
 | `POST /api/auth/app-check` | bot 凭据通道开关探测（带 `X-QuayBot-App-Key`） |
@@ -320,6 +321,44 @@ npm start
 | `WS /<账号>/remoteN/__dsh/ws` | 密文全双工通道 |
 | `POST /<账号>/remoteN/__dsh/v3/pair\|challenge\|bind` | 设备配对与绑定 |
 | `GET /<账号>/remoteN/__dsh/health` | 宿主机在线探活 |
+
+### 延迟探测 API 对接
+
+正式接口：
+
+```text
+GET https://quaybot.cc.cd/api/latency
+```
+
+无需账号、Cookie 或 App Key。Cloudflare Worker、自托管 Node 网关都使用相同路径。
+
+成功响应（HTTP 200）：
+
+```json
+{
+  "ok": true,
+  "serverTime": "2026-12-13T18:20:00.000Z",
+  "requestId": "7a30e174-5a78-4c17-b017-0d247f7f30b1"
+}
+```
+
+响应头含 `Cache-Control: no-store, no-cache, must-revalidate`、`X-Request-Id`、`Timing-Allow-Origin: *`；CORS 允许跨域 GET/OPTIONS。每 IP 令牌桶容量 20、每秒补充 1 个 token；超限返回 HTTP 429、`Retry-After` 和 `{"ok":false,"error":"rate_limited","retryAfterSec":1}`。请求体保持为空；接口在网关边缘直接响应，不经过 Agent 或 Durable Object。
+
+**RTT 计算**：客户端记录发出请求前与收到完整响应后的单调时钟差：
+
+```text
+rttMs = monotonicNowAfterResponse - monotonicNowBeforeRequest
+```
+
+例如 JavaScript 使用 `performance.now()`；原生客户端使用 `SystemClock.elapsedRealtimeNanos()` / `mach_continuous_time` 等单调时钟。`serverTime` 是诊断用墙钟时间戳，**不要用它与客户端墙钟相减作为 RTT**，因为两台机器时钟可能不同步。商用展示建议连续测 3–5 次，报告中位数，并单独记录 HTTP 状态码、错误率和采样时间。
+
+curl 快速验证：
+
+```bash
+curl -i https://quaybot.cc.cd/api/latency
+```
+
+常见响应：`200` 成功，`405` 方法错误（仅 GET/OPTIONS），`429` 该客户端 IP 超出速率限制。`/ping` 与 `/healthz` 仍是存活探测，不替代此延迟接口。
 
 **只保留一页**：`/auth` 是唯一的浏览器页面，仅供 DSH 插件 iframe 内嵌完成账号登录（登录成功后用 `postMessage` 把 `hostId` / `agentSecret` 交给插件，`targetOrigin` 必须是可核验来源）。独立站点页面 `/`、`/login`、`/register`、`/reset`、`/devices`、`/account` 与 `/api/auth/send-code|register|login|reset-password|rotate-secret` 均已移除；管理面板 HTML 只在独立管理端口开放。
 
