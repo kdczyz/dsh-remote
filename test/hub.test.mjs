@@ -399,12 +399,22 @@ test('零知识安全加固：无明文 agentSecret 落盘、密钥轮换踢下�
   let agent = null
 
   try {
-    // 1) 浏览器登录页已移除：/auth 不再渲染页面，只返回 JSON 404
+    // 1) /auth 只服务「App 插件内嵌登录页」：直接访问返回页面，但页面里绝不出现 DSH_APP_LOGIN_KEY 原文
     const authRes = await fetch(`${base}/auth`)
-    assert.equal(authRes.status, 404)
-    assert.equal((await authRes.json()).error, 'missing_host')
+    assert.equal(authRes.status, 200)
+    assert.match(authRes.headers.get('content-type') || '', /text\/html/)
+    assert.equal(authRes.headers.get('cache-control'), 'no-store')
+    const authHtml = await authRes.text()
+    assert.match(authHtml, /登录/)
+    assert.ok(!authHtml.includes('UnitTestAppKey'))
+
+    // 未授权来源 embed 一律 403（postMessage 会交出 hostId / agentSecret，来源不可核验就不渲染）
     const evilEmbedRes = await fetch(`${base}/auth?embed=1&parentOrigin=https://evil.example`)
-    assert.equal(evilEmbedRes.status, 404)
+    assert.equal(evilEmbedRes.status, 403)
+    // 白名单来源可以内嵌，并把该来源写进 postMessage targetOrigin
+    const okEmbedRes = await fetch(`${base}/auth?embed=1&parentOrigin=http://127.0.0.1:44691`)
+    assert.equal(okEmbedRes.status, 200)
+    assert.match(await okEmbedRes.text(), /127\.0\.0\.1:44691/)
 
     // 2) 注册分配高熵不可枚举随机路径，且 accounts.json 中绝对不含明文 agentSecret
     await fetch(`${base}/api/auth/send-code`, {
@@ -1697,3 +1707,182 @@ test('App 原生账号管理：发验证码/注册/找回（绕过 Turnstile）+
   }
 })
 
+
+test('账号登录会话有效期为 30 天（避免隔夜即失效，满足即装即用）', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-cookiettl-'))
+  try {
+    const store = new HubAccountStore({ dataDir, adminPassword: 'UnitTestAdminPassword99', logger: silentLogger })
+    const token = store.issueUserCookieToken('ttl@example.com')
+    const exp = Number(String(token || '').split('.')[0])
+    const ttlDays = (exp - Date.now()) / 86_400_000
+    assert.ok(ttlDays > 29.9 && ttlDays <= 30.01, `session ttl should be ~30 days, got ${ttlDays}`)
+  } finally {
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('GitHub 授权登录回调链路：start 302 到 GitHub，callback 用 profile 建账号并写会话 Cookie', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-ghcb-'))
+  const hub = createGatewayServerReal({
+    host: '127.0.0.1', port: 0, adminPort: 0, dataDir,
+    publicUrl: 'https://quaybot.cc.cd', requireAccount: true,
+    adminPassword: 'UnitTestAdminPassword99',
+    githubClientId: 'Iv1.test', githubClientSecret: 'secret',
+    githubFetcher: async (url) => {
+      if (String(url).includes('access_token')) return { ok: true, json: async () => ({ access_token: 't' }) }
+      if (String(url).endsWith('/user')) return { ok: true, json: async () => ({ id: 987654321, login: 'cbuser', email: 'cbuser@example.com' }) }
+      return { ok: false, json: async () => ({}) }
+    },
+    logger: silentLogger,
+  })
+  const addr = await hub.listen()
+  const base = `http://127.0.0.1:${addr.port}`
+  try {
+    const st = await fetch(`${base}/api/auth/github/start`, { redirect: 'manual' })
+    assert.equal(st.status, 302)
+    const authUrl = new URL(st.headers.get('location'))
+    assert.equal(authUrl.hostname, 'github.com')
+    const state = authUrl.searchParams.get('state')
+    assert.ok(state)
+
+    const cb = await fetch(`${base}/auth/github/callback?code=valid&state=${encodeURIComponent(state)}`, { redirect: 'manual' })
+    assert.equal(cb.status, 302)
+    assert.equal(cb.headers.get('location'), '/devices')
+    const setCookie = cb.headers.get('set-cookie') || ''
+    assert.match(setCookie, /dsh_hub_user=/)
+    assert.match(setCookie, /Max-Age=2592000/)
+
+    // state 一次性：重放失败
+    const replay = await fetch(`${base}/auth/github/callback?code=valid&state=${encodeURIComponent(state)}`, { redirect: 'manual' })
+    assert.equal(replay.status, 400)
+  } finally {
+    await hub.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('GitHub 深链回调链：?app=1 授权后返回深链票据，App 用票据换会话 Cookie，票据一次性', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-ghdeeplink-'))
+  const hub = createGatewayServerReal({
+    host: '127.0.0.1', port: 0, adminPort: 0, dataDir,
+    publicUrl: 'https://quaybot.cc.cd', requireAccount: true,
+    adminPassword: 'UnitTestAdminPassword99',
+    appLoginKey: TEST_APP_KEY,
+    githubClientId: 'Iv1.test', githubClientSecret: 'secret',
+    githubFetcher: async (url) => {
+      if (String(url).includes('access_token')) return { ok: true, json: async () => ({ access_token: 't' }) }
+      if (String(url).endsWith('/user')) return { ok: true, json: async () => ({ id: 111222333, login: 'deeplinkuser', email: 'deeplink@example.com' }) }
+      return { ok: false, json: async () => ({}) }
+    },
+    logger: silentLogger,
+  })
+  const addr = await hub.listen()
+  const base = `http://127.0.0.1:${addr.port}`
+  try {
+    const st = await fetch(`${base}/api/auth/github/start?app=1`, { redirect: 'manual' })
+    const state = new URL(st.headers.get('location')).searchParams.get('state')
+    const cb = await fetch(`${base}/auth/github/callback?code=valid&state=${encodeURIComponent(state)}`, { redirect: 'manual' })
+    assert.equal(cb.status, 200)
+    const html = await cb.text()
+    const dm = /quaybot:\/\/auth\/callback\?ticket=([^&"\\]+)/.exec(html)
+    assert.ok(dm, 'callback page must contain App deeplink with ticket')
+    const ticket = decodeURIComponent(dm[1])
+
+    // 用票据 + appKey 换会话
+    const consume = await fetch(`${base}/api/auth/app-consume-oauth-ticket`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-quaybot-app-key': TEST_APP_KEY },
+      body: JSON.stringify({ ticket }),
+    })
+    assert.equal(consume.status, 200)
+    const cj = await consume.json()
+    assert.equal(cj.ok, true)
+    assert.equal(cj.user?.email, 'deeplink@example.com')
+    assert.ok(Array.isArray(cj.user?.hosts), 'must return user.hosts for App parseLoginResponse')
+    assert.match(consume.headers.get('set-cookie') || '', /dsh_hub_user=/)
+
+    // 票据一次性
+    const again = await fetch(`${base}/api/auth/app-consume-oauth-ticket`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-quaybot-app-key': TEST_APP_KEY },
+      body: JSON.stringify({ ticket }),
+    })
+    assert.equal(again.status, 401)
+  } finally {
+    await hub.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('GitHub start 兼容带设备路径前缀（避免被纯盲设备通道拦截为 e2e_strict_required）', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-ghprefix-'))
+  const hub = createGatewayServerReal({
+    host: '127.0.0.1', port: 0, adminPort: 0, dataDir,
+    publicUrl: 'https://quaybot.cc.cd', requireAccount: true,
+    adminPassword: 'UnitTestAdminPassword99',
+    githubClientId: 'Iv1.test', githubClientSecret: 'secret',
+    githubFetcher: async () => ({ ok: false }),
+    logger: silentLogger,
+  })
+  const addr = await hub.listen()
+  const base = `http://127.0.0.1:${addr.port}`
+  try {
+    // 带 /<account>/remoteN 前缀，仍应被识别为控制面 auth 路由
+    const r = await fetch(`${base}/1206047395/remote1/api/auth/github/start?app=1`, { redirect: 'manual' })
+    assert.equal(r.status, 302)
+    assert.match(r.headers.get('location') || '', /github\.com\/login\/oauth\/authorize/)
+  } finally {
+    await hub.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+test('插件 GitHub 登录回调：purpose=bind 授权后 302 回跳带票据，票据换完整凭据且一次性', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'quayremote-ghplugin-'))
+  const hub = createGatewayServerReal({
+    host: '127.0.0.1', port: 0, adminPort: 0, dataDir,
+    publicUrl: 'https://quaybot.cc.cd', requireAccount: true,
+    adminPassword: 'UnitTestAdminPassword99',
+    githubClientId: 'Iv1.test', githubClientSecret: 'secret',
+    githubFetcher: async (url) => {
+      if (String(url).includes('access_token')) return { ok: true, json: async () => ({ access_token: 't' }) }
+      if (String(url).endsWith('/user')) return { ok: true, json: async () => ({ id: 222333444, login: 'pluginuser', email: 'plugin@example.com' }) }
+      return { ok: false, json: async () => ({}) }
+    },
+    logger: silentLogger,
+  })
+  const addr = await hub.listen()
+  const base = `http://127.0.0.1:${addr.port}`
+  try {
+    const returnUrl = `${base}/g/`
+    const st = await fetch(`${base}/api/auth/github/start?purpose=bind&embed=1&deviceKey=dev_plugin_123&deviceLabel=Phone&returnUrl=${encodeURIComponent(returnUrl)}`, { redirect: 'manual' })
+    const state = new URL(st.headers.get('location')).searchParams.get('state')
+    const cb = await fetch(`${base}/auth/github/callback?code=valid&state=${encodeURIComponent(state)}`, { redirect: 'manual' })
+    assert.equal(cb.status, 302)
+    const dest = new URL(cb.headers.get('location'))
+    assert.equal(`${dest.origin}${dest.pathname}`, returnUrl)
+    const ticket = dest.searchParams.get('dsh_github_ticket')
+    assert.ok(ticket, 'redirect must carry one-time ticket')
+
+    const ex = await fetch(`${base}/api/auth/github/plugin-ticket`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ticket }),
+    })
+    assert.equal(ex.status, 200)
+    const cred = await ex.json()
+    assert.equal(cred.ok, true)
+    assert.equal(cred.email, 'plugin@example.com')
+    assert.match(cred.secret, /^[0-9a-f]{64}$/, 'must return agentSecret')
+    assert.ok(cred.hostId)
+
+    // 一次性
+    const ex2 = await fetch(`${base}/api/auth/github/plugin-ticket`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ ticket }),
+    })
+    assert.equal(ex2.status, 401)
+  } finally {
+    await hub.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})

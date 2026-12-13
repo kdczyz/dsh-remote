@@ -12,7 +12,7 @@
  */
 
 import http from 'node:http'
-import { createHash, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -21,6 +21,7 @@ import { acceptKey, WebSocketConnection } from './ws.mjs'
 import { HubAccountStore, RESERVED_SLUGS } from './hub-accounts.mjs'
 import { sendVerificationEmail } from './hub-smtp.mjs'
 import { renderAdminPage } from './hub-pages.mjs'
+import { renderPluginAuthError, renderPluginAuthPage } from './hub-auth-page.mjs'
 
 const RESERVED_SEGMENTS = RESERVED_SLUGS
 
@@ -349,6 +350,47 @@ function sendHtml(res, status, html, extraHeaders = {}) {
     ...extraHeaders,
   })
   res.end(body)
+}
+
+/**
+ * GitHub OAuth：用授权 code 换取 access_token，再拉取用户身份与已验证主邮箱。
+ * 仅用于恢复 App 的 GitHub 授权登录回调链路（bot-only 网关不提供任何网页登录页面）。
+ */
+async function exchangeGitHubProfile(code, callback, { clientId, clientSecret, fetcher }) {
+  const doFetch = typeof fetcher === 'function' ? fetcher : fetch
+  const tokenRes = await doFetch('https://github.com/login/oauth/access_token', {
+    method: 'POST',
+    headers: { accept: 'application/json', 'content-type': 'application/json' },
+    body: JSON.stringify({ client_id: clientId, client_secret: clientSecret, code, redirect_uri: callback }),
+  })
+  const tokenJson = await tokenRes.json().catch(() => ({}))
+  const accessToken = tokenJson?.access_token
+  if (!accessToken) return { ok: false, error: 'github_token_exchange_failed' }
+  const headers = {
+    accept: 'application/vnd.github+json',
+    authorization: `Bearer ${accessToken}`,
+    'user-agent': 'QuayRemote',
+  }
+  const userRes = await doFetch('https://api.github.com/user', { headers })
+  const user = await userRes.json().catch(() => ({}))
+  if (!user || !Number.isFinite(Number(user.id))) return { ok: false, error: 'github_profile_failed' }
+  let email = String(user.email || '').trim()
+  if (!email) {
+    const emailsRes = await doFetch('https://api.github.com/user/emails', { headers })
+    const emails = await emailsRes.json().catch(() => [])
+    const primary = Array.isArray(emails) ? emails.find((e) => e?.primary && e?.verified) || emails.find((e) => e?.verified) : null
+    email = String(primary?.email || '').trim()
+  }
+  return {
+    ok: true,
+    profile: {
+      id: Number(user.id),
+      login: String(user.login || ''),
+      name: String(user.name || ''),
+      avatar_url: String(user.avatar_url || ''),
+      email,
+    },
+  }
 }
 
 function acceptUpgradeWithExtraHeaders(req, socket, head, { maxPayload = 64 * 1024 * 1024, extraHeaders = [] } = {}) {
@@ -1241,10 +1283,35 @@ export function createGatewayServer({
     appLoginAttempts.delete(key)
   }
 
+  // 插件内嵌登录页（/auth）用的短票据：HMAC(派生密钥, 客户端 IP)。
+  // 页面里只出现这份按 IP 派生的票据，DSH_APP_LOGIN_KEY 原文永不下发；
+  // 票据离开该 IP 即失效，避免被直接分享拿去刷注册/登录。
+  const appGateSecret = appLoginKeyNormalized
+    ? createHash('sha256').update(`dsh-hub-app-gate:${appLoginKeyNormalized}`).digest()
+    : null
+  function appGateToken(req) {
+    if (!appGateSecret) return ''
+    const ip = extractClientIp(req, trustedProxySet) || 'unknown'
+    return createHmac('sha256', appGateSecret).update(String(ip)).digest('hex').slice(0, 48)
+  }
+  function safeEqualText(a, b) {
+    const left = Buffer.from(String(a || ''), 'utf8')
+    const right = Buffer.from(String(b || ''), 'utf8')
+    if (left.length === 0 || left.length !== right.length) return false
+    return timingSafeEqual(left, right)
+  }
+
   function appKeyValid(req) {
     if (!appLoginKeyNormalized) return false
     const provided = String(req.headers['x-quaybot-app-key'] || '').trim()
-    return safeEqualHex(provided, appLoginKeyNormalized)
+    if (safeEqualHex(provided, appLoginKeyNormalized)) return true
+    // 内嵌登录页：票据或同 IP 派生的短票据均可通过，等价于「浏览器里的 App 通道」
+    const gate = String(req.headers['x-quaybot-app-gate'] || '').trim()
+    if (gate && appGateSecret) {
+      const expected = appGateToken(req)
+      if (expected && safeEqualText(gate, expected)) return true
+    }
+    return false
   }
 
   function getRoom(hostId) {
@@ -1281,7 +1348,51 @@ export function createGatewayServer({
   function userCookieHeader(email, req) {
     const token = accountStore.issueUserCookieToken(email)
     const secureAttr = isHttpsRequest(req) ? '; Secure' : ''
-    return `${USER_COOKIE_NAME}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=43200${secureAttr}`
+    // 与 hub-accounts.mjs 的 USER_COOKIE_TTL_MS（30 天）保持一致
+    return `${USER_COOKIE_NAME}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000${secureAttr}`
+  }
+
+  // GitHub 深链回调票据：App 用浏览器完成 OAuth 后，服务端签一次性票据并 302 到 quaybot:// 深链，
+  // App 拿票据调 app-consume-oauth-ticket 换会话 Cookie。票据 5 分钟有效、一次性消费。
+  const appOAuthTickets = new Map()
+  function issueAppOAuthTicket(email) {
+    const token = randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '')
+    appOAuthTickets.set(token, { email, exp: Date.now() + 5 * 60 * 1000 })
+    return token
+  }
+  function consumeAppOAuthTicket(token) {
+    const rec = appOAuthTickets.get(String(token || ''))
+    if (!rec) return null
+    appOAuthTickets.delete(String(token || ''))
+    if (rec.exp < Date.now()) return null
+    return rec.email
+  }
+
+  // 插件 WebView GitHub 登录：一次性凭据票据（hostId/secret 只存服务端内存，agentSecret 不进 URL）
+  const pluginGithubTickets = new Map()
+  function issuePluginGithubTicket(payload) {
+    const token = randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '')
+    pluginGithubTickets.set(token, { payload, exp: Date.now() + 5 * 60 * 1000 })
+    return token
+  }
+  function consumePluginGithubTicket(token) {
+    const key = String(token || '')
+    const rec = pluginGithubTickets.get(key)
+    if (!rec) return null
+    pluginGithubTickets.delete(key)
+    if (rec.exp < Date.now()) return null
+    return rec.payload
+  }
+  function isAllowedPluginReturnUrl(raw) {
+    try {
+      const u = new URL(String(raw || ''))
+      if (u.protocol !== 'https:' && u.protocol !== 'http:') return false
+      const host = u.hostname.toLowerCase()
+      const allow = new Set(['localhost', '127.0.0.1', 'meapi.cc.cd', 'quaybot.cc.cd'])
+      if (allow.has(host) || host.endsWith('.meapi.cc.cd') || host.endsWith('.quaybot.cc.cd')) return true
+      try { if (new URL(String(publicUrl || '')).hostname.toLowerCase() === host) return true } catch {}
+      return false
+    } catch { return false }
   }
 
   const normalizeEmailSafe = (v) => String(v || '').trim().toLowerCase()
@@ -1338,6 +1449,152 @@ export function createGatewayServer({
     // 账号接口只保留带 X-QuayBot-App-Key 的 App 通道，见下方 /api/auth/app-*。
 
     // ── GitHub OAuth 网页 / 插件 / App 回调全部移除（浏览器登录流程）──
+    // ── GitHub 授权登录回调链路（仅恢复 App 登录所需，不提供任何网页登录页面）──
+    if (method === 'GET' && pathname === '/api/auth/github/start') {
+      if (!githubClientId || !githubClientSecret) {
+        return sendJson(res, 404, { ok: false, error: 'github_oauth_disabled' }), true
+      }
+      const email = String(url.searchParams.get('email') || '').trim()
+      const appFlow = url.searchParams.get('app') === '1'
+      const purpose = url.searchParams.get('purpose') === 'bind' ? 'bind' : (appFlow ? 'login' : 'bind')
+      const deviceKey = String(url.searchParams.get('deviceKey') || '').trim()
+      const deviceLabel = String(url.searchParams.get('deviceLabel') || '').trim()
+      const returnUrlRaw = String(url.searchParams.get('returnUrl') || '').trim()
+      const returnUrl = isAllowedPluginReturnUrl(returnUrlRaw) ? returnUrlRaw : ''
+      const state = accountStore.createGithubState({ email, purpose, remoteIp, app: appFlow, deviceKey, deviceLabel, returnUrl })
+      const callback = String(githubCallbackUrl || '').trim()
+        || `${String(effectivePublicUrl || '').replace(/\/+$/, '')}/auth/github/callback`
+      const authUrl = new URL('https://github.com/login/oauth/authorize')
+      authUrl.searchParams.set('client_id', githubClientId)
+      authUrl.searchParams.set('redirect_uri', callback)
+      authUrl.searchParams.set('state', state)
+      authUrl.searchParams.set('scope', 'read:user user:email')
+      authUrl.searchParams.set('allow_signup', 'true')
+      res.writeHead(302, { location: authUrl.toString(), 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' })
+      res.end()
+      return true
+    }
+    if (method === 'GET' && (pathname === '/auth/github/callback' || pathname === '/api/auth/github/callback')) {
+      if (!githubClientId || !githubClientSecret) {
+        return sendJson(res, 404, { ok: false, error: 'github_oauth_disabled' }), true
+      }
+      const code = String(url.searchParams.get('code') || '').trim()
+      const state = String(url.searchParams.get('state') || '').trim()
+      const stateRec = accountStore.consumeGithubState(state)
+      if (!code || !stateRec) {
+        return sendJson(res, 400, { ok: false, error: 'github_oauth_invalid', message: 'GitHub 授权已取消或状态已失效，请重试' }), true
+      }
+      const callback = String(githubCallbackUrl || '').trim()
+        || `${String(effectivePublicUrl || '').replace(/\/+$/, '')}/auth/github/callback`
+      let exchanged
+      try {
+        exchanged = await exchangeGitHubProfile(code, callback, { clientId: githubClientId, clientSecret: githubClientSecret, fetcher: githubFetcher })
+      } catch {
+        exchanged = { ok: false, error: 'github_oauth_network_error' }
+      }
+      if (!exchanged?.ok) {
+        return sendJson(res, 401, { ok: false, error: exchanged?.error || 'github_oauth_failed', message: 'GitHub 授权失败，请重试' }), true
+      }
+      const result = accountStore.githubLoginOrCreate({
+        profile: exchanged.profile,
+        stateRec,
+        remoteIp,
+        reqOrigin: origin,
+      })
+      if (!result?.ok) {
+        return sendJson(res, result?.status || 400, result), true
+      }
+      const headers = { 'set-cookie': userCookieHeader(result.user.email, req) }
+      // App 浏览器 intent 流程（?app=1）：签一次性票据，经完成页触发 quaybot:// 深链回传 App，
+      // App 用票据调 app-consume-oauth-ticket 换会话 Cookie。Chrome 89+ 禁止 302 直接跳自定义 scheme，故用 JS 中转页。
+      if (stateRec.app) {
+        const ticket = issueAppOAuthTicket(result.user.email)
+        const deepLink = `quaybot://auth/callback?ticket=${encodeURIComponent(ticket)}&email=${encodeURIComponent(result.user.email)}`
+        const safeLink = String(deepLink).replace(/"/g, '&quot;').replace(/</g, '&lt;')
+        const doneHtml = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>登录完成</title>
+<style>body{font-family:system-ui;background:#0f1115;color:#e8eaed;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px;text-align:center}a{display:inline-block;margin-top:20px;padding:12px 24px;background:#2563eb;color:#fff;border-radius:10px;text-decoration:none;font-weight:600}</style></head><body><div>
+<div style="font-size:42px">✅</div><h2>GitHub 授权成功</h2><p id="s">正在返回 QuayBot App…</p>
+<a id="open" href="${safeLink}">打开 QuayBot App</a>
+<p style="font-size:12px;color:#9aa0a6;margin-top:16px">若未自动跳转，请点上方按钮</p>
+</div><script>
+(function(){var link=${JSON.stringify(deepLink).replace(/</g,'\\u003c')};var n=0;function go(){n++;try{window.location.href=link}catch(e){}var s=document.getElementById('s');if(s)s.textContent='正在返回 App…（第 '+n+' 次）'}go();var t=setInterval(function(){if(n>=3){clearInterval(t)}else{go()}},1200)})();
+</script></body></html>`
+        return sendHtml(res, 200, doneHtml, { ...headers, 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff' })
+      }
+      // 插件 WebView 流程（purpose=bind）：注册设备、签发 agentSecret，生成一次性凭据票据回跳插件页面。
+      if (stateRec.purpose === 'bind' && stateRec.returnUrl && isAllowedPluginReturnUrl(stateRec.returnUrl)) {
+        let enroll = null
+        try {
+          enroll = accountStore.enrollDeviceHost({
+            email: result.user.email,
+            deviceKey: stateRec.deviceKey || '',
+            deviceLabel: stateRec.deviceLabel || '',
+            isHostOnline: (hid) => Boolean(getRoom(hid)?.allAgents?.size),
+            reqOrigin: origin,
+          })
+        } catch {}
+        const ticket = issuePluginGithubTicket({
+          email: result.user.email,
+          hostId: enroll?.ok ? enroll.hostId : (result.user.hostId || result.user.slug),
+          slug: result.user.slug,
+          secret: enroll?.ok ? enroll.agentSecret : (result.user.agentSecret || ''),
+          publicUrl: enroll?.ok && enroll.host ? buildEntryUrl(enroll.hostId, origin) : (result.user.publicUrl || ''),
+          deviceLabel: stateRec.deviceLabel || result.user.deviceLabel || '',
+        })
+        const sep = stateRec.returnUrl.includes('?') ? '&' : '?'
+        const dest = `${stateRec.returnUrl}${sep}dsh_github_ticket=${encodeURIComponent(ticket)}`
+        res.writeHead(302, { location: dest, 'cache-control': 'no-store', ...headers })
+        res.end()
+        return true
+      }
+      // WebView 流程：写会话 Cookie 并跳到设备页，App 在 baseUrl 下检测到 dsh_hub_user 即视为登录成功
+      res.writeHead(302, { location: '/devices', 'cache-control': 'no-store', ...headers })
+      res.end()
+      return true
+    }
+
+    // 插件 WebView GitHub 登录：用回跳带来的票据换取完整凭据（含 agentSecret），票据一次性消费
+    if (method === 'POST' && pathname === '/api/auth/github/plugin-ticket') {
+      let body
+      try { body = await readJsonBody(req) } catch { return sendJson(res, 400, { ok: false, error: 'invalid_json' }), true }
+      const payload = consumePluginGithubTicket(body.ticket)
+      if (!payload || !payload.email) {
+        return sendJson(res, 401, { ok: false, error: 'plugin_ticket_invalid', message: '登录票据无效或已过期，请重新授权' }), true
+      }
+      if (!payload.secret) {
+        return sendJson(res, 409, { ok: false, error: 'plugin_password_setup_required', message: '该账号尚未设置中转密码，请先设置后再绑定' }), true
+      }
+      sendJson(res, 200, {
+        ok: true,
+        email: payload.email,
+        hostId: payload.hostId,
+        slug: payload.slug,
+        secret: payload.secret,
+        publicUrl: payload.publicUrl,
+        deviceLabel: payload.deviceLabel,
+        gatewayUrl: publicUrl || origin,
+      }, { 'cache-control': 'no-store' })
+      return true
+    }
+
+    // GitHub 深链回调票据换会话：App 带 appKey + 一次性 ticket 换 dsh_hub_user 会话 Cookie。
+    if (method === 'POST' && pathname === '/api/auth/app-consume-oauth-ticket') {
+      if (!appKeyValid(req)) return sendJson(res, 401, { ok: false, error: 'invalid_app_key', message: '客户端凭据无效' }), true
+      let body
+      try { body = await readJsonBody(req) } catch { return sendJson(res, 400, { ok: false, error: 'invalid_json' }), true }
+      const email = consumeAppOAuthTicket(body.ticket)
+      if (!email) {
+        return sendJson(res, 401, { ok: false, error: 'oauth_ticket_invalid', message: '授权票据无效或已过期，请重新登录' }), true
+      }
+      const user = accountStore.getUserByEmail(email)
+      if (!user || user.disabled) {
+        return sendJson(res, 403, { ok: false, error: 'account_disabled', message: '账号已被禁用' }), true
+      }
+      const safeUser = { email: user.email, slug: user.slug, hosts: describeHosts(user.email, effectivePublicUrl) }
+      sendJson(res, 200, { ok: true, user: safeUser }, { 'set-cookie': userCookieHeader(email, req) })
+      return true
+    }
+
     // ── 账号认证接口（浏览器版 send-code / register / login 已移除，仅保留 App 版）──
     // 账号免密绑定票据：已登录账号凭会话 Cookie 为名下某台设备换取短期票据，
     // App 用票据在宿主机 E2EE bind（auth=account）免设备密码直连。
@@ -1376,8 +1633,7 @@ export function createGatewayServer({
         sendJson(res, 405, { ok: false, error: 'method_not_allowed' })
         return true
       }
-      const provided = String(req.headers['x-quaybot-app-key'] || '').trim()
-      const enabled = Boolean(appLoginKeyNormalized) && safeEqualHex(provided, appLoginKeyNormalized)
+      const enabled = appKeyValid(req)
       sendJson(res, 200, { ok: true, enabled })
       return true
     }
@@ -1387,8 +1643,7 @@ export function createGatewayServer({
         sendJson(res, 404, { ok: false, error: 'app_login_disabled', message: '服务端未开启 App 登录通道' })
         return true
       }
-      const provided = String(req.headers['x-quaybot-app-key'] || '').trim()
-      if (!safeEqualHex(provided, appLoginKeyNormalized)) {
+      if (!appKeyValid(req)) {
         sendJson(res, 401, { ok: false, error: 'invalid_app_key', message: '客户端凭据无效' })
         return true
       }
@@ -1771,6 +2026,43 @@ export function createGatewayServer({
       return sendJson(res, 426, { error: 'expected_websocket' })
     }
 
+    // ── 插件内嵌登录页（/auth）──
+    // App 通道（/api/auth/app-*）本来就是给客户端用的，但浏览器页面曾被整条移除，
+    // 导致插件 iframe 打开 /auth 只拿到 missing_host。这里恢复成同一套账号体系的服务端页面。
+    if ((url.pathname === '/auth' || url.pathname === '/auth/') && (req.method === 'GET' || req.method === 'HEAD')) {
+      const reqOrigin = publicUrl || `${isHttpsRequest(req) ? 'https' : 'http'}://${String(req.headers.host || 'dsh-hub.invalid')}`
+      const isEmbed = url.searchParams.get('embed') === '1'
+      const requestedParent = String(url.searchParams.get('parentOrigin') || '').trim()
+      // postMessage 会把 hostId / agentSecret 交给内嵌方，因此来源必须可核验：
+      // 只放行同源、publicUrl 同源与显式白名单（DSH_AUTH_EMBED_ALLOWED_ORIGINS）。
+      if (isEmbed && requestedParent) {
+        let sameOrigin = ''
+        try { sameOrigin = new URL(reqOrigin).origin } catch { sameOrigin = '' }
+        const allowedEmbedOrigins = new Set([sameOrigin, ...authEmbedAllowedOrigins].filter(Boolean))
+        if (!allowedEmbedOrigins.has(requestedParent)) {
+          sendHtml(res, 403, renderPluginAuthError('来源未授权，无法在此页面内嵌登录', 403), { 'cache-control': 'no-store' })
+          return
+        }
+      }
+      try {
+        const html = renderPluginAuthPage({
+          embed: isEmbed,
+          theme: url.searchParams.get('theme') === 'light' ? 'light' : 'dark',
+          parentOrigin: requestedParent,
+          deviceKey: url.searchParams.get('deviceKey') || '',
+          deviceLabel: url.searchParams.get('deviceLabel') || '',
+          publicOrigin: reqOrigin,
+          appGate: appGateToken(req),
+          allowRegister: Boolean(appLoginKeyNormalized),
+        })
+        sendHtml(res, 200, html, { 'cache-control': 'no-store' })
+      } catch (err) {
+        logger?.warn?.(`dsh-gateway-hub auth page error: ${String(err?.message ?? err)}`)
+        sendHtml(res, 500, renderPluginAuthError('登录页渲染失败，请稍后重试', 500))
+      }
+      return
+    }
+
     // 主服务端口明确拒绝 /admin 与 /api/admin/*（管理面板仅在独立管理端口提供）
     if (
       url.pathname === '/admin'
@@ -1781,12 +2073,31 @@ export function createGatewayServer({
       return sendJson(res, 404, { error: 'not_found' })
     }
 
-    // 控制面路由仅保留 bot 账号 API（浏览器页面已全部移除）
+    // 控制面路由仅保留 bot 账号 API（浏览器页面已全部移除）。
+    // 兼容带设备路径前缀的访问（/<account>/remoteN/api/auth/...）：浏览器可能残留 host cookie/前缀导致
+    // GitHub 授权请求被误判到设备通道（e2e_strict_required）。这里剥掉前缀后按控制面处理。
+    let controlUrl = url
+    let authPath = url.pathname
+    const segs = authPath.split('/')
+    if (segs[1] && isValidHostId(segs[1])) {
+      const stripLen = (segs[2] && DEVICE_SEGMENT_RE.test(segs[2])) ? 3 : 2
+      const candidate = '/' + segs.slice(stripLen).join('/')
+      if (
+        candidate.startsWith('/api/auth/')
+        || candidate.startsWith('/api/account/')
+        || candidate === '/auth/github/callback'
+      ) {
+        authPath = candidate
+        controlUrl = new URL(url.toString())
+        controlUrl.pathname = candidate
+      }
+    }
     if (
-      url.pathname.startsWith('/api/auth/')
-      || url.pathname.startsWith('/api/account/')
+      authPath.startsWith('/api/auth/')
+      || authPath.startsWith('/api/account/')
+      || authPath === '/auth/github/callback'
     ) {
-      handleControlRoutes(req, res, url).then((handled) => {
+      handleControlRoutes(req, res, controlUrl).then((handled) => {
         if (!handled) sendJson(res, 404, { error: 'not_found' })
       }).catch((err) => {
         logger?.warn?.(`dsh-gateway-hub control route error: ${String(err?.message ?? err)}`)
@@ -2015,8 +2326,8 @@ if (isMain) {
   const trustedProxyIps = process.env.DSH_TRUSTED_PROXIES !== undefined
     ? process.env.DSH_TRUSTED_PROXIES.split(',').map((s) => s.trim()).filter(Boolean)
     : ['127.0.0.1', '::1']
-  // 浏览器页面与内嵌登录已移除，embed 来源白名单不再使用。
-  const authEmbedAllowedOrigins = []
+  // 插件内嵌登录页（/auth）允许的父页面来源：同源与 publicUrl 之外，再放行这里列出的独立客户端域。
+  const authEmbedAllowedOrigins = parseOriginList(process.env.DSH_AUTH_EMBED_ALLOWED_ORIGINS || '')
   const corsAllowedOrigins = parseOriginList(process.env.DSH_CORS_ALLOWED_ORIGINS || '')
   const smtp = process.env.DSH_SMTP_USER && process.env.DSH_SMTP_PASS
     ? {

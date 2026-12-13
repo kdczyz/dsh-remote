@@ -8,3 +8,7 @@ hosts.json
 telemetry.json
 node_modules/
 .DS_Store
+*.bak
+*.bak-*
+*.log
+hub.env

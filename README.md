@@ -3,7 +3,7 @@
 ![Node.js](https://img.shields.io/badge/Node.js-%3E%3D20-339933?logo=node.js&logoColor=white)
 ![零依赖](https://img.shields.io/badge/dependencies-0-brightgreen)
 ![E2EE](https://img.shields.io/badge/E2EE-AES--256--GCM-blueviolet)
-![页面访问](https://img.shields.io/badge/page%20access-DISABLED-red)
+![页面访问](https://img.shields.io/badge/page%20access-plugin%20%2Fauth%20only-orange)
 ![盲中转](https://img.shields.io/badge/blind%20relay-ENABLED-brightgreen)
 ![License](https://img.shields.io/badge/license-MIT-blue)
 
@@ -30,6 +30,7 @@
 - [14. 部署](#14-部署)
 - [15. 安全边界：本设计不承诺什么](#15-安全边界本设计不承诺什么)
 - [16. 加密程度与信任边界](#16-加密程度与信任边界)
+- [17. 开源许可](#17-开源许可)
 
 ---
 
@@ -116,7 +117,8 @@ quaybot.cc.cd 生产环境复核：
 
 | 探测项 | 结果 |
 | --- | --- |
-| 业务端口页面路径（`/`、`/auth`、`/devices` 等） | `404 JSON`，无 HTML；管理面板仅在独立端口开放 |
+| 业务端口页面路径（`/`、`/devices` 等） | `404 JSON`，无 HTML |
+| 插件内嵌登录页 `GET /auth` | `200` HTML（`no-store`）；`?embed=1` 且 `parentOrigin` 不在白名单时 `403` |
 | 网页版账号接口（`send-code` / `register` / `login` 等） | `404`，仅保留 app-* 通道 |
 | bot 凭据通道 `/api/auth/app-check`（带 key） | `200 {"ok":true,"enabled":true}` |
 | E2EE 探活 `/<slug>/remoteN/__dsh/health` | `200` |
@@ -279,6 +281,7 @@ npm start
 | `DSH_BLIND_RELAY_ONLY` | `0`（模板建议 `1`） | 纯盲中转：不透传任何明文 |
 | `DSH_TRUSTED_PROXIES` | `127.0.0.1,::1` | 仅信任这些来源的 `X-Real-IP` / `X-Forwarded-For` |
 | `DSH_CORS_ALLOWED_ORIGINS` | 空 | 允许跨域直连密文通道的客户端域 |
+| `DSH_AUTH_EMBED_ALLOWED_ORIGINS` | 空 | 插件内嵌登录页额外信任的父页面来源（同源与 publicUrl 同源自动放行） |
 | `DSH_SMTP_HOST/PORT/USER/PASS` | Gmail SMTPS `465` | 邮箱验证码投递 |
 | `DSH_APP_LOGIN_KEY` | —— | bot 凭据通道共享密钥（必填，否则 bot 无法登录） |
 | `DSH_APP_LOGIN_MAX_FAILURES` | `5` | 同一 IP+账号连续失败锁定阈值 |
@@ -296,6 +299,8 @@ npm start
 | 路径 | 说明 |
 | --- | --- |
 | `GET /ping` `GET /healthz` | 健康检查，返回 `200 ok` |
+| `GET /auth` | 插件内嵌登录页（登录 / 注册 / 找回）；`?embed=1&parentOrigin=` 仅接受同源、`DSH_GATEWAY_PUBLIC_URL` 同源或白名单来源，其余 `403` |
+| `GET /api/auth/github/start`、`GET /auth/github/callback`、`POST /api/auth/github/plugin-ticket` | GitHub 授权登录与插件绑定票据（`state` 一次性） |
 | `POST /api/auth/app-check` | bot 凭据通道开关探测（带 `X-QuayBot-App-Key`） |
 | `POST /api/auth/app-send-code` | 发邮箱验证码（替代网页 Turnstile） |
 | `POST /api/auth/app-register` | 注册（支持 `registerDevice` 自动登记） |
@@ -314,7 +319,7 @@ npm start
 | `POST /<账号>/remoteN/__dsh/v3/pair\|challenge\|bind` | 设备配对与绑定 |
 | `GET /<账号>/remoteN/__dsh/health` | 宿主机在线探活 |
 
-**已移除**：`/`、`/auth`、`/login`、`/register`、`/reset`、`/devices`、`/account`、`/auth/github/callback`、`/api/auth/send-code|register|login|reset-password|rotate-secret`、GitHub OAuth 系列、`/api/auth/github/*`。管理面板 HTML 保留在独立管理端口。
+**只保留一页**：`/auth` 是唯一的浏览器页面，仅供 DSH 插件 iframe 内嵌完成账号登录（登录成功后用 `postMessage` 把 `hostId` / `agentSecret` 交给插件，`targetOrigin` 必须是可核验来源）。独立站点页面 `/`、`/login`、`/register`、`/reset`、`/devices`、`/account` 与 `/api/auth/send-code|register|login|reset-password|rotate-secret` 均已移除；管理面板 HTML 只在独立管理端口开放。
 
 > `/botmode/api/*` 与 `/api/remote.mux` 不是网关自身路由——它们经网关盲转发到宿主机上的 DSH 插件 / Agent，由后者实现。
 
@@ -459,3 +464,13 @@ systemctl --user daemon-reload && systemctl --user enable --now dsh-remote
 - 明文 / 业务路径（`/api/*`、`/botmode/api/*`、`/__dsh/connect`、`*.html`）→ 边缘 `403`，一个字节都不转发
 - E2EE 端点 `/__dsh/health` → `200`；bot 凭据通道 `app-check` → `enabled:true`
 - 宿主机 Agent 以 `e2e=strict` 经 `rt`/`bulk` 双泳道自动重连成功
+
+---
+
+## 17. 开源许可
+
+本项目以 **MIT License** 开源，版权归 kdczyz 所有，全文见 [LICENSE](LICENSE)。
+
+- 允许商用、修改、再发布与私有化部署，保留版权声明与许可声明即可。
+- 仓库内不含任何生产密钥：`DSH_APP_LOGIN_KEY`、`DSH_ADMIN_PASSWORD`、`DSH_HUB_SESSION_SECRET`、SMTP 密码全部通过环境变量注入（`.env.example` 只有占位符）。
+- 安全问题请不要公开提 issue，先私下联系维护者，修好后再一起披露。
